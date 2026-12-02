@@ -66,7 +66,7 @@ export function temporaryTunnel(port, supervise) {
           await delay(200);
         }
         const reason = diagnostic || (relay.running ? '等待 30 秒后仍未识别到会议网址。' : 'SSH 连接已经关闭，服务没有返回会议网址。');
-        throw new Error('申请公网会议链接失败。' + reason + '\n请记录上方原因，再关闭窗口。');
+        throw new Error('申请公网会议链接失败。' + reason);
       },
     };
   } catch (error) {

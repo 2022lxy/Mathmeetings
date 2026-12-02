@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { httpsOrigin, temporaryTunnel } from './public-tunnel.mjs';
+import { cloudflareTunnel } from './cloudflare-tunnel.mjs';
 import { openLauncherControl, requestLauncherStop } from './launcher-control.mjs';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
@@ -83,7 +84,7 @@ function supervise(command, args, options) {
 async function healthy(origin, timeout, running, launchId) {
   const deadline = Date.now() + timeout;
   while (running() && Date.now() < deadline) {
-    const response = await fetch(origin + '/api/health', { redirect: 'error', signal: AbortSignal.timeout(1000) })
+    const response = await fetch(origin + '/api/health', { redirect: 'error', signal: AbortSignal.timeout(4000) })
       .catch(() => null);
     const status = response?.ok && response.headers.get('x-mathmeeting-launch-id') === launchId
       ? await response.json().catch(() => null) : null;
@@ -113,8 +114,13 @@ async function start() {
   const vpn = process.argv.includes('--tailscale') ? tailnetAccess(url) : null;
   let origin = fixed ?? vpn?.origin ?? url;
   // Keep another launcher from installing or rebuilding this copy while this one prepares it.
-  const reservedPort = createServer((socket) => socket.destroy());
   const launchId = randomUUID();
+  const reservedPort = createServer((request, response) => {
+    if (request.url !== '/api/health') return response.writeHead(404).end();
+    response.writeHead(200, { 'content-type': 'application/json', 'x-mathmeeting-launch-id': launchId });
+    response.end('{"ok":true}');
+  });
+  const stopSignal = new AbortController();
   let server;
   let relay;
   let tunnel;
@@ -122,6 +128,7 @@ async function start() {
   const running = () => !stopping && (server?.running ?? false) && (relay?.running ?? true);
   const stop = () => {
     stopping = true;
+    stopSignal.abort();
     server?.stop();
     relay?.stop();
   };
@@ -151,9 +158,25 @@ async function start() {
     if (stopping) return;
     if (online && !fixed) {
       console.log('正在申请临时 HTTPS 地址。');
-      tunnel = temporaryTunnel(port, supervise);
-      relay = tunnel.relay;
-      origin = await tunnel.origin();
+      for (const openTunnel of [temporaryTunnel, cloudflareTunnel]) {
+        try {
+          tunnel = await openTunnel(port, supervise, stopSignal.signal);
+          relay = tunnel.relay;
+          if (stopping) return;
+          origin = await tunnel.origin();
+          if (!await healthy(origin, 45_000, () => !stopping && relay.running, launchId)) {
+            throw new Error(tunnel.healthFailure || '已取得网址，但公网请求未能到达本机。');
+          }
+          break;
+        } catch (error) {
+          relay?.stop();
+          await Promise.all([relay?.completion, tunnel?.cleaned]);
+          relay = tunnel = undefined;
+          if (stopping) return;
+          if (openTunnel === cloudflareTunnel) throw new Error('备用线路失败。' + error.message);
+          console.log('SSH 线路未就绪。' + error.message + '\n正在自动切换到 Cloudflare 备用线路，请保持窗口打开。');
+        }
+      }
     }
     if (stopping) return;
     await new Promise((resolve) => reservedPort.close(resolve));
