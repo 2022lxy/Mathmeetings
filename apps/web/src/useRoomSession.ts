@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import type { Snapshot } from '../../../packages/shared/src/index'
+import { useEffect, useRef, useState } from 'react'
+import type { Meeting, Snapshot } from '../../../packages/shared/src/index'
 import { api, ApiError, isSessionError, meetingPath } from './api'
 import { messageFrom } from './format'
 
@@ -9,6 +9,7 @@ export function useRoomSession(id: string, initialSnapshot?: Snapshot) {
   const [ended, setEnded] = useState('')
   const [error, setError] = useState('')
   const path = meetingPath(id)
+  const receive = useRef<(next: Snapshot) => void>(() => undefined)
 
   useEffect(() => {
     let active = true
@@ -88,6 +89,7 @@ export function useRoomSession(id: string, initialSnapshot?: Snapshot) {
       }
     }
 
+    receive.current = accept
     if (initialSnapshot) accept(initialSnapshot)
     void check(false)
     connect()
@@ -112,8 +114,9 @@ export function useRoomSession(id: string, initialSnapshot?: Snapshot) {
   }, [path, initialSnapshot])
 
   async function act(action: string, data = {}) {
-    const result = await api<{ snapshot?: Snapshot }>(path + '/' + action, data)
-    if (result?.snapshot) setSnapshot(result.snapshot)
+    const result = await api<{ snapshot?: Snapshot; meeting?: Meeting }>(path + '/' + action, data)
+    if (result?.snapshot) receive.current(result.snapshot)
+    else if (snapshot && result?.meeting?.state === 'ended') receive.current({ ...snapshot, meeting: result.meeting })
   }
 
   return { snapshot, connection, ended, error, act }
