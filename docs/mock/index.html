@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="在浏览器内体验 MathMeeting 科研讨论班会议室。">
+  <meta name="color-scheme" content="light dark">
+  <title>MathMeeting · 模拟会议</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./demo.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="bar">
+      <div class="brand"><span class="mark" aria-hidden="true">∑</span><strong>Math<span>Meeting</span></strong></div>
+      <button type="button" class="button theme" id="theme">切换深色主题</button>
+    </div>
+  </header>
+  <main>
+    <div class="heading">
+      <div>
+        <h1>科研讨论班</h1>
+        <p>会议演示仅在当前浏览器运行。成员和音视频均为模拟。</p>
+      </div>
+      <div class="meeting-state">
+        <span id="meeting-status" class="status"><i aria-hidden="true"></i><span>模拟会议进行中</span></span>
+        <time id="clock" datetime="PT0S" aria-label="会议已持续时间">00:00</time>
+      </div>
+    </div>
+    <div class="workspace">
+      <section id="stage" class="stage" aria-label="共享画面">
+        <div class="stage-empty" id="stage-empty">
+          <span class="stage-icon" aria-hidden="true">▣</span>
+          <h2 id="stage-title">当前没有共享画面</h2>
+          <p id="stage-hint">选择「共享示例文档」可查看模拟报告画面。</p>
+          <button type="button" id="restart" class="button primary" hidden>重新开始演示</button>
+        </div>
+        <article class="document" id="document" hidden>
+          <p class="document-label">样例讲义 · Fourier 分析</p>
+          <h2>从函数到频谱</h2>
+          <p>设 <i>f</i> 为周期为 2π 的函数。它的 Fourier 系数由区间 [−π, π] 上的积分确定。</p>
+          <div class="formula" role="math" aria-label="傅里叶系数等于二派分之一乘以从负派到派的积分，被积函数为 f(x) 乘以 e 的负 i n x 次方">
+            <i>c</i><sub>n</sub> = <span class="fraction"><span>1</span><span>2π</span></span> ∫<sub>−π</sub><sup>π</sup> <i>f</i>(<i>x</i>) e<sup>−inx</sup> d<i>x</i>
+          </div>
+          <p>例如，<i>f</i>(<i>x</i>) = cos(<i>x</i>) 时，仅 <i>n</i> = ±1 对应的系数非零。</p>
+        </article>
+        <button type="button" id="fullscreen" class="button stage-button" hidden>全屏</button>
+      </section>
+      <section class="panel controls" aria-label="会议工具">
+        <div class="tool-group">
+          <button type="button" class="button" id="microphone" aria-pressed="false">打开麦克风</button>
+          <button type="button" class="button" id="hand" aria-pressed="false">举手</button>
+          <button type="button" class="button primary" id="share" aria-pressed="false">共享示例文档</button>
+        </div>
+        <button type="button" class="button danger" id="end">结束演示</button>
+      </section>
+      <aside class="panel sidebar" aria-label="成员和聊天">
+        <div class="tabs">
+          <button type="button" id="members-tab" aria-controls="members-panel" aria-pressed="true">成员 <span class="count">3</span></button>
+          <button type="button" id="chat-tab" aria-controls="chat-panel" aria-pressed="false">聊天</button>
+        </div>
+        <div id="members-panel" class="members">
+          <ul>
+            <li><span class="avatar own" aria-hidden="true">你</span><div><strong>你（主持人）</strong><small id="self-status">麦克风已关闭</small></div></li>
+            <li><span class="avatar" aria-hidden="true">林</span><div><strong>林同学</strong><small>模拟成员</small></div></li>
+            <li><span class="avatar" aria-hidden="true">陈</span><div><strong>陈同学</strong><small>模拟成员</small></div></li>
+          </ul>
+        </div>
+        <div id="chat-panel" class="chat" hidden>
+          <ul id="messages" class="messages" role="log" aria-label="聊天记录"></ul>
+          <form id="chat-form">
+            <input id="chat-input" maxlength="300" aria-label="聊天消息" placeholder="输入演示消息" required>
+            <button type="submit" class="button primary" id="send">发送</button>
+          </form>
+        </div>
+      </aside>
+    </div>
+
+    <p id="feedback" class="feedback" role="status"></p>
+  </main>
+</body>
+</html>
