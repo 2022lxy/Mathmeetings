@@ -4,7 +4,16 @@
 
 当前版本默认使用 Mock，可在普通电脑上体验会务和费用保护。火山引擎 Web RTC 已接入，真实音视频及长会测试的状态见 [测试报告](docs/TEST_REPORT.md)。
 
-## 本地启动
+## Windows 双击启动 Mock
+
+1. 安装 [Node.js LTS](https://nodejs.org/zh-cn/download)（22.18 或更高）。
+2. [下载项目 ZIP](https://github.com/2022lxy/Mathmeetings/archive/refs/heads/main.zip)，全部解压，进入解压后的项目文件夹。
+3. 双击 `Start-Mock-Windows.cmd`。首次运行需要联网下载依赖，网站启动后会打开主持人登录页。如果浏览器没有自动打开，把启动窗口显示的网址复制到浏览器。
+4. 右键点击项目文件夹里的 `.env.mock`，选择 **打开方式 → 记事本**。用 `ADMIN_USERNAME`（默认 `admin`）和 `ADMIN_PASSWORD` 等号右边的值登录。填写会议名称（例如「测试会议」），依次点击 **创建会议 → 开始会议 → 进入会议**。保持启动窗口打开，按 Ctrl+C 可停止。
+
+练习邀请时，在主持人控制台点 **复制邀请链接**，在同一电脑的浏览器无痕窗口粘贴链接，填写昵称即可。Mock 模式模拟麦克风和共享状态，无需火山引擎账号。配置和会议记录保存在该文件夹的 `.env.mock` 与 `data/mock.sqlite`。
+
+## 命令行启动
 
 安装 Node.js 22.18 或更高版本，在 Git Bash、PowerShell 或 Linux shell 中运行：
 
