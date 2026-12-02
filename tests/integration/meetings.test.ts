@@ -1,0 +1,206 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { buildApp, readConfig } from '../../apps/server/src/index.ts';
+import type { Meeting, RtcGrant, Snapshot } from '../../packages/shared/src/index.ts';
+
+const origin = 'http://localhost:3000';
+const credentials = { username: 'integration-admin', password: 'integration-mock-password' };
+let app: FastifyInstance;
+let directory: string;
+let config: ReturnType<typeof readConfig>;
+let host: string;
+
+function post(url: string, payload: object = {}, cookie?: string) {
+  return app.inject({ method: 'POST', url, payload, headers: { origin, ...(cookie && { cookie }) } });
+}
+
+function get(url: string, cookie?: string) {
+  return app.inject({ method: 'GET', url, headers: cookie ? { cookie } : {} });
+}
+
+function cookieFrom(response: Awaited<ReturnType<typeof post>>) {
+  const raw = response.headers['set-cookie'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (!value) throw new Error('Expected session cookie');
+  return value.split(';')[0];
+}
+
+async function createRoom(options: Partial<Meeting> & { password?: string } = {}) {
+  const response = await post('/api/meetings', {
+    name: '公式与文档讨论班', durationMinutes: 150, maxParticipants: 15,
+    waitingRoom: false, allowShareRequests: true, ...options,
+  }, host);
+  expect(response.statusCode, response.body).toBeLessThan(300);
+  return '/api/meetings/' + response.json<{ meeting: Meeting }>().meeting.id;
+}
+
+beforeEach(async () => {
+  directory = mkdtempSync(join(tmpdir(), 'mathmeeting-api-'));
+  config = readConfig({
+    APP_ORIGIN: origin, DATABASE_PATH: join(directory, 'test.sqlite'), RTC_MODE: 'mock',
+    MASTER_KEY: randomBytes(32).toString('hex'), ADMIN_USERNAME: credentials.username,
+    ADMIN_PASSWORD: credentials.password,
+  });
+  app = await buildApp(config);
+  const response = await post('/api/auth/login', credentials);
+  expect(response.statusCode, response.body).toBe(200);
+  expect(response.headers['set-cookie']).toContain('HttpOnly');
+  host = cookieFrom(response);
+});
+
+afterEach(async () => {
+  await app?.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+it('checks Origin, admission, session identity, and RTC grant boundaries', async () => {
+  const offOrigin = await app.inject({
+    method: 'POST', url: '/api/auth/login', payload: credentials, headers: { origin: 'http://localhost:9999' },
+  });
+  expect(offOrigin.statusCode).toBe(403);
+  const path = await createRoom({ password: 'room-password-7', waitingRoom: true });
+  expect((await post(path + '/start', {}, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/token')).statusCode).toBeGreaterThanOrEqual(400);
+  const wrong = await post(path + '/join', { nickname: '访客', password: 'incorrect' });
+  expect(wrong.statusCode).toBeGreaterThanOrEqual(400);
+  const hosting = await post(path + '/join', {}, host);
+  expect(hosting.statusCode, hosting.body).toBeLessThan(300);
+  const invited = await post(path + '/join', { nickname: '参会学生', password: 'room-password-7' });
+  expect(invited.statusCode, invited.body).toBeLessThan(300);
+  const guest = cookieFrom(invited);
+  const { snapshot } = invited.json<{ snapshot: Snapshot }>();
+  expect(snapshot.self.status).toBe('waiting');
+  expect((await post(path + '/token', {}, guest)).statusCode).toBeGreaterThanOrEqual(400);
+  const manage = { action: 'admit', memberId: snapshot.self.id };
+  expect((await post(path + '/manage', manage, guest)).statusCode).toBeGreaterThanOrEqual(400);
+  const admitted = await post(path + '/manage', manage, host);
+  expect(admitted.statusCode, admitted.body).toBeLessThan(300);
+  const token = await post(path + '/token', {}, guest);
+  expect(token.statusCode, token.body).toBe(200);
+  const { grant } = token.json<{ grant: RtcGrant }>();
+  expect(grant).toMatchObject({ mock: true, roomId: snapshot.meeting.id, userId: snapshot.self.id });
+  expect(grant.expiresAt).toBeGreaterThan(Date.now());
+  expect(grant.expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
+  expect((await get(path + '/session', guest)).statusCode).toBe(200);
+  expect((await post(path + '/manage', { action: 'remove', memberId: snapshot.self.id }, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/token', {}, guest)).statusCode).toBeGreaterThanOrEqual(400);
+});
+
+it('prevents concurrent budget oversubscription and persists the reservation across restart', async () => {
+  const first = await createRoom();
+  const second = await createRoom();
+  const third = await createRoom();
+  const fourth = await createRoom();
+  const responses = await Promise.all([first, second, third, fourth].map((path) => post(path + '/start', {}, host)));
+  const started = responses.filter((response) => response.statusCode < 300);
+  const refused = responses.filter((response) => response.statusCode === 409);
+  expect(started, responses.map((response) => response.body).join('\n')).toHaveLength(3);
+  expect(refused).toHaveLength(1);
+  const blocked = [first, second, third, fourth][responses.indexOf(refused[0])];
+  await app.close();
+  app = await buildApp(config);
+  expect((await post(blocked + '/start', {}, host)).statusCode).toBe(409);
+  const ended = [first, second, third, fourth][responses.indexOf(started[0])];
+  expect((await post(ended + '/end', {}, host)).statusCode).toBeLessThan(300);
+  expect((await post(blocked + '/start', {}, host)).statusCode).toBeLessThan(300);
+});
+
+it('grants the exclusive presentation floor atomically and enforces revocation', async () => {
+  const path = await createRoom();
+  expect((await post(path + '/start', {}, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/join', {}, host)).statusCode).toBeLessThan(300);
+  const joined = await Promise.all(['报告人甲', '报告人乙'].map((nickname) => post(path + '/join', { nickname })));
+  for (const response of joined) expect(response.statusCode, response.body).toBeLessThan(300);
+  const candidates = joined.map((response) => ({
+    id: response.json<{ snapshot: Snapshot }>().snapshot.self.id,
+    cookie: cookieFrom(response),
+  }));
+  const grants = await Promise.all(candidates.map(({ id }) =>
+    post(path + '/manage', { action: 'grant-share', memberId: id }, host),
+  ));
+  const index = grants.findIndex((result) => result.statusCode < 300);
+  expect(index, grants.map((result) => result.body).join('\n')).toBeGreaterThanOrEqual(0);
+  expect(grants[1 - index].statusCode).toBe(409);
+  expect((await post(path + '/share/start', {}, candidates[1 - index].cookie)).statusCode).toBe(409);
+  const start = await post(path + '/share/start', {}, candidates[index].cookie);
+  expect(start.statusCode, start.body).toBeLessThan(300);
+  expect(start.json<{ snapshot: Snapshot }>().snapshot).toMatchObject({
+    presenterId: candidates[index].id, sharing: true,
+  });
+  const revoked = await post(path + '/manage', { action: 'revoke-share' }, host);
+  expect(revoked.statusCode, revoked.body).toBeLessThan(300);
+  expect(revoked.json<{ snapshot: Snapshot }>().snapshot).toMatchObject({ presenterId: null, sharing: false });
+  expect((await post(path + '/share/start', {}, candidates[index].cookie)).statusCode).toBe(403);
+});
+
+it('keeps separate guest identity while accepting repeat join in the same browser', async () => {
+  const path = await createRoom({ maxParticipants: 2 });
+  expect((await post(path + '/start', {}, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/join', {}, host)).statusCode).toBeLessThan(300);
+  const joined = await post(path + '/join', { nickname: '稳定会话' });
+  expect(joined.statusCode, joined.body).toBeLessThan(300);
+  const repeated = await post(path + '/join', { nickname: '稳定会话' }, cookieFrom(joined));
+  expect(repeated.statusCode, repeated.body).toBeLessThan(300);
+  expect(repeated.json<{ snapshot: Snapshot }>().snapshot.self.id).toBe(joined.json<{ snapshot: Snapshot }>().snapshot.self.id);
+  expect((await post(path + '/join', { nickname: '第三人' })).statusCode).toBe(409);
+});
+
+it('restores a returning host and transfers moderation to an invited guest', async () => {
+  const staff = { username: 'seminar-host', password: 'integration-host-password' };
+  const created = await post('/api/admin/hosts', staff, host);
+  expect(created.statusCode, created.body).toBe(201);
+  const signedIn = await post('/api/auth/login', staff);
+  expect(signedIn.statusCode, signedIn.body).toBe(200);
+  host = cookieFrom(signedIn);
+  const path = await createRoom({ waitingRoom: true });
+  expect((await post(path + '/start', {}, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/join', {}, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/leave', {}, host)).statusCode).toBeLessThan(300);
+  const returned = await post(path + '/join', {}, host);
+  expect(returned.statusCode, returned.body).toBeLessThan(300);
+  expect(returned.json<{ snapshot: Snapshot }>().snapshot.self).toMatchObject({ role: 'host', status: 'active' });
+
+  const invited = await post(path + '/join', { nickname: '候补主持人' });
+  expect(invited.statusCode, invited.body).toBeLessThan(300);
+  const guest = cookieFrom(invited);
+  const memberId = invited.json<{ snapshot: Snapshot }>().snapshot.self.id;
+  expect((await post(path + '/manage', { action: 'admit', memberId }, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/manage', { action: 'transfer', memberId }, host)).statusCode).toBeLessThan(300);
+  expect((await post(path + '/manage', { action: 'lock' }, host)).statusCode).toBe(403);
+  expect((await post(path + '/manage', { action: 'lock' }, guest)).statusCode).toBeLessThan(300);
+  expect((await get('/api/admin/apps', guest)).statusCode).toBe(401);
+});
+
+it('blocks an unapproved real media trial and keeps AppKey out of DTOs', async () => {
+  await app.close();
+  app = await buildApp({ ...config, mode: 'volcengine' } as typeof config);
+  const syntheticKey = 'unit-test-only-synthetic-rtc-key';
+  const application = await post('/api/admin/apps', {
+    name: '合成凭证测试', owner: '测试', providerAppId: '123456789012345678901234',
+    appKey: syntheticKey, enabled: true, isDefault: true,
+  }, host);
+  expect(application.statusCode, application.body).toBe(201);
+  expect(application.body).not.toContain(syntheticKey);
+  const path = await createRoom();
+  const response = await post(path + '/start', {}, host);
+  expect(response.statusCode).toBe(503);
+  expect(response.json()).toMatchObject({ code: 'RTC_HARD_STOP_UNVERIFIED' });
+});
+
+it('ends live meetings and preserves the audit trail when their budget is lowered', async () => {
+  const path = await createRoom();
+  expect((await post(path + '/start', {}, host)).statusCode).toBe(200);
+  const { meeting } = (await get(path)).json<{ meeting: Meeting }>();
+  const changed = await app.inject({
+    method: 'PATCH', url: '/api/admin/apps/' + meeting.appId, headers: { origin, cookie: host },
+    payload: { warningMinutes: 0, budgetMinutes: 1 },
+  });
+  expect(changed.statusCode, changed.body).toBe(200);
+  expect((await get(path)).json<{ meeting: Meeting }>().meeting.state).toBe('ended');
+  const audit = (await get('/api/admin/audit', host)).json<{ events: Array<{ action: string; target: string }> }>();
+  expect(audit.events).toContainEqual(expect.objectContaining({ action: 'meeting.stop.budget', target: meeting.id }));
+});
