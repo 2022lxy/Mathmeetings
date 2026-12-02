@@ -8,6 +8,14 @@
 
 当前版本默认使用 Mock，可在普通电脑上体验会务和费用保护。火山引擎 Web RTC 已接入，真实音视频及长会测试的状态见 [测试报告](docs/TEST_REPORT.md)。
 
+## 通过 Tailscale VPN 邀请同学
+
+1. 你和同学安装并连接 Tailscale。同学需要能通过 Tailscale 访问你的电脑。可以使用同一个 Tailscale 网络，也可以在 Tailscale 控制台的 **Machines** 中将这台电脑的访问权限单独分享给同学。 [安装 Tailscale](https://tailscale.com/download) · [分享一台设备](https://tailscale.com/kb/1084/sharing)
+2. 关闭原来的 Mock 启动窗口。把新版 ZIP 解压出来的项目文件复制到你原来运行会议的文件夹，选择替换同名源码文件，保留原来的 `.env.mock` 和 `data`。双击 **`Start-Mock-VPN-Windows.cmd`**。第一次运行时，按 Tailscale 的提示为该网络启用 MagicDNS 和 HTTPS。 [下载新版 ZIP](https://github.com/2022lxy/Mathmeetings/archive/refs/heads/main.zip) · [Tailscale HTTPS](https://tailscale.com/kb/1153/enabling-https)
+3. 从启动窗口打开 `https://…ts.net:8443` 的主持人地址，用原来的账号密码登录。在主持人控制台选中会议，点 **复制邀请链接**，把新链接发给同学。同学连接 Tailscale 后打开链接，填写昵称和会议密码（如果设置了）。保留启动窗口，电脑和 Tailscale 都须保持在线。
+
+该脚本使用 Tailscale Serve 的前台私有 HTTPS 代理。Mock 后端仍监听回环地址。按 Ctrl+C 停止应用及本次代理。连接校园 VPN 的同学需能经该 VPN 路由至主机。Windows 双击入口适用于 Tailscale。Mock 支持远程同学实际加入、聊天和举手，音视频为模拟。 [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve)
+
 ## Windows 双击启动 Mock
 
 1. 安装 [Node.js LTS](https://nodejs.org/zh-cn/download)（22.18 或更高）。

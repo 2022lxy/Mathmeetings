@@ -7,7 +7,11 @@ where node.exe >nul 2>&1 || goto missing_node
 node -e "const [major, minor] = process.versions.node.split('.').map(Number); process.exit(major > 22 || (major === 22 && minor >= 18) ? 0 : 1)"
 if errorlevel 1 goto missing_node
 where npm.cmd >nul 2>&1 || goto missing_node
-node "scripts\start-mock.mjs"
+if /i "%~1"=="--tailscale" (
+  node "scripts\start-mock.mjs" --tailscale
+) else (
+  node "scripts\start-mock.mjs"
+)
 if errorlevel 1 goto failed
 popd
 exit /b 0

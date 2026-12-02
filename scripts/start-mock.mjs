@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
@@ -25,6 +26,65 @@ function npm(args, failure) {
   else run('npm', args, failure);
 }
 
+function tailnetAccess(localUrl) {
+  const defaultExe = join(process.env.ProgramFiles || 'C:\\Program Files', 'Tailscale', 'tailscale.exe');
+  const executable = windows && existsSync(defaultExe) ? defaultExe : 'tailscale';
+  const control = (...args) => {
+    const result = spawnSync(executable, args, { encoding: 'utf8', timeout: 5000 });
+    if (result.error?.code === 'ENOENT') throw new Error('请安装 Tailscale 并连接后再启动 VPN 版。');
+    if (result.status !== 0) throw new Error('无法读取 Tailscale 状态，请打开 Tailscale 并确认已连接。');
+    try {
+      return JSON.parse(result.stdout);
+    } catch {
+      throw new Error('无法读取 Tailscale 状态，请更新 Tailscale 后重试。');
+    }
+  };
+  const status = control('status', '--json');
+  const name = status?.Self?.DNSName?.replace(/\.$/, '');
+  if (status?.BackendState !== 'Running' || !/^[a-z0-9][a-z0-9.-]*\.ts\.net$/i.test(name ?? '')) {
+    throw new Error('请先连接 Tailscale，并确认你的 Tailscale 网络已启用 MagicDNS。');
+  }
+  const serveConfig = control('serve', 'status', '--json');
+  const port = 8443;
+  const usesPort = (config) => config?.TCP?.[port] ||
+    Object.keys(config?.Web ?? {}).some((address) => address.endsWith(':' + port)) ||
+    Object.entries(config?.AllowFunnel ?? {}).some(([address, allowed]) => allowed && address.endsWith(':' + port));
+  if (usesPort(serveConfig) || Object.values(serveConfig?.Foreground ?? {}).some(usesPort)) {
+    throw new Error('Tailscale 的 8443 端口已有服务。请关闭旧的 VPN 会议窗口后重试。');
+  }
+  return {
+    origin: new URL(`https://${name}:${port}`).origin,
+    executable,
+    args: ['serve', `--https=${port}`, localUrl],
+  };
+}
+
+function supervise(command, args, options) {
+  const child = spawn(command, args, options);
+  let running = true;
+  const completion = new Promise((resolve) => {
+    child.once('exit', (code) => { running = false; resolve(code); });
+    child.once('error', () => { running = false; resolve(1); });
+  });
+  return {
+    get running() { return running; },
+    completion,
+    stop() { if (running) child.kill(); },
+  };
+}
+
+async function healthy(origin, timeout, running) {
+  const deadline = Date.now() + timeout;
+  while (running() && Date.now() < deadline) {
+    const response = await fetch(origin + '/api/health', { redirect: 'error', signal: AbortSignal.timeout(1000) })
+      .catch(() => null);
+    const status = response?.ok ? await response.json().catch(() => null) : null;
+    if (status?.ok === true && running()) return true;
+    await delay(250);
+  }
+  return false;
+}
+
 async function start() {
   if (!existsSync(configPath) && existsSync(databasePath)) {
     throw new Error('已有 Mock 数据库，但找不到 .env.mock。请找回原 .env.mock，或将 data/mock.sqlite 移到其他位置后重新启动。');
@@ -38,6 +98,8 @@ async function start() {
 
   const host = '127.0.0.1';
   const url = `http://${host}:${port}`;
+  const vpn = process.argv.includes('--tailscale') ? tailnetAccess(url) : null;
+  const origin = vpn?.origin ?? url;
   // Keep another launcher from installing or rebuilding this copy while this one prepares it.
   const reservedPort = createServer((socket) => socket.destroy());
   await new Promise((resolve, reject) => {
@@ -64,14 +126,14 @@ async function start() {
     await new Promise((resolve) => reservedPort.close(resolve));
   }
 
-  const server = spawn(process.execPath, ['--import', 'tsx', 'apps/server/src/index.ts'], {
+  const server = supervise(process.execPath, ['--import', 'tsx', 'apps/server/src/index.ts'], {
     stdio: 'inherit',
     env: {
       ...process.env,
       ...config,
       HOST: host,
       PORT: String(port),
-      APP_ORIGIN: url,
+      APP_ORIGIN: origin,
       DATABASE_PATH: databasePath,
       WEB_DIST: 'apps/web/dist',
       RTC_MODE: 'mock',
@@ -79,42 +141,46 @@ async function start() {
       TRUST_PROXY: '0',
     },
   });
-  let exited = false;
-  const completion = new Promise((resolve) => {
-    server.once('exit', (code) => { exited = true; resolve(code); });
-    server.once('error', () => { exited = true; resolve(1); });
-  });
+  let relay;
   let stopping = false;
+  const running = () => !stopping && server.running && (relay?.running ?? true);
   const stop = () => {
     stopping = true;
-    if (!exited) server.kill();
+    relay?.stop();
+    server.stop();
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
   try {
-    const deadline = Date.now() + 20_000;
-    while (!exited && !stopping && Date.now() < deadline) {
-      const health = await fetch(url + '/api/health', { signal: AbortSignal.timeout(1000) }).catch(() => null);
-      if (health?.ok && !exited && !stopping) {
-        const loginUrl = url + '/?page=host';
-        console.log(`Mock 已启动，浏览器地址为 ${loginUrl}`);
-        console.log('请用记事本打开 .env.mock，使用 ADMIN_USERNAME 和 ADMIN_PASSWORD 登录。');
-        console.log('保留这个窗口以继续运行。按 Ctrl+C 停止。');
-        if (windows) {
-          const browser = spawn('explorer.exe', [loginUrl], { detached: true, stdio: 'ignore' });
-          browser.on('error', () => console.log('请把上面的网址复制到浏览器打开。'));
-          browser.unref();
-        }
-        if (await completion !== 0 && !stopping) throw new Error('Mock 服务意外退出。');
-        return;
-      }
-      await delay(250);
+    if (!await healthy(url, 20_000, running)) {
+      if (stopping) return;
+      throw new Error('Mock 未能启动。请检查上方错误。');
     }
-    if (!stopping) throw new Error('Mock 未能启动。请检查上方错误。');
+    if (vpn) {
+      console.log('正在启动 Tailscale 私有 HTTPS。首次使用时，请按 Tailscale 的提示开启 HTTPS。');
+      // Foreground Serve is tied to this child process and does not persist on exit.
+      relay = supervise(vpn.executable, vpn.args, { stdio: 'inherit' });
+      if (!await healthy(origin, 180_000, running)) {
+        if (stopping) return;
+        throw new Error('暂时无法打开 Tailscale 会议地址。请检查上方提示，并确认 MagicDNS 和 HTTPS 已启用。');
+      }
+    }
+    const loginUrl = origin + '/?page=host';
+    console.log(`Mock 已启动，浏览器地址为 ${loginUrl}`);
+    console.log('请用记事本打开 .env.mock，使用 ADMIN_USERNAME 和 ADMIN_PASSWORD 登录。');
+    if (vpn) console.log('登录后在主持人控制台复制邀请链接，发给有权访问这台电脑的 Tailscale 同学。');
+    console.log('保留这个窗口以继续运行。按 Ctrl+C 停止。');
+    if (windows) {
+      const browser = spawn('explorer.exe', [loginUrl], { detached: true, stdio: 'ignore' });
+      browser.on('error', () => console.log('请把上面的网址复制到浏览器打开。'));
+      browser.unref();
+    }
+    const exitCode = await Promise.race([server.completion, relay?.completion ?? server.completion]);
+    if (!stopping && (relay || exitCode !== 0)) throw new Error('Mock 或 Tailscale 服务已退出。');
   } finally {
     stop();
-    await completion;
+    await Promise.all([server.completion, relay?.completion]);
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
   }
