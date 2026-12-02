@@ -8,6 +8,8 @@
 
 当前版本默认使用 Mock，可在普通电脑上体验会务和费用保护。火山引擎 Web RTC 已接入，真实音视频及长会测试的状态见 [测试报告](docs/TEST_REPORT.md)。
 
+**同学只用浏览器入会**。已有 Windows SSH 的主持人可以生成临时 HTTPS 链接，继续使用本地 Mock 会议。 [免装 VPN 的操作](docs/MOCK_LINK.md)
+
 ## 通过 Tailscale VPN 邀请同学
 
 1. 你和同学安装并连接 Tailscale。同学需要能通过 Tailscale 访问你的电脑。可以使用同一个 Tailscale 网络，也可以在 Tailscale 控制台的 **Machines** 中将这台电脑的访问权限单独分享给同学。 [安装 Tailscale](https://tailscale.com/download) · [分享一台设备](https://tailscale.com/kb/1084/sharing)
