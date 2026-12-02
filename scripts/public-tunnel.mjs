@@ -47,9 +47,12 @@ export function temporaryTunnel(port, supervise) {
       let output = '';
       stream.setEncoding('utf8').on('data', (chunk) => {
         output = (output + chunk).slice(-8192);
-        const lines = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split(/[\r\n]+/);
-        diagnostic = lines.filter((line) => /denied|failed|error|closed|refused|reset|timed out|cannot|could not|bad configuration|not accessible/i.test(line)).at(-1)?.slice(0, 300) || diagnostic;
-        address ??= output.match(/https:\/\/[a-z0-9-]+\.lhr\.life(?=\/|[\s\x1b]|$)/i)?.[0];
+        const plain = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+        const lines = plain.split(/[\r\n]+/);
+        diagnostic = lines.filter((line) => !/if you get|check the faq/i.test(line) && /denied|failed|error|closed|refused|reset|timed out|cannot|could not|bad configuration|not accessible/i.test(line)).at(-1)?.slice(0, 300) || diagnostic;
+        address ??= plain.match(/https:\/\/[a-z0-9-]+\.lhr\.life(?=\/|[\s\x1b]|$)/i)?.[0];
+        const assigned = plain.match(/(?:^|\s)([a-z0-9-]+(?:\.[a-z0-9-]+)+) tunneled with tls termination/i);
+        if (!address && assigned) address = 'https://' + assigned[1];
       });
     }
     const cleaned = relay.completion.then(() => rmSync(directory, { recursive: true, force: true }));
@@ -63,7 +66,7 @@ export function temporaryTunnel(port, supervise) {
           await delay(200);
         }
         const reason = diagnostic || (relay.running ? '等待 30 秒后仍未识别到会议网址。' : 'SSH 连接已经关闭，服务没有返回会议网址。');
-        throw new Error('申请公网会议链接失败。' + reason + '\n可以将主持电脑连接手机热点，再双击启动会议。');
+        throw new Error('申请公网会议链接失败。' + reason + '\n请记录上方原因，再关闭窗口。');
       },
     };
   } catch (error) {
