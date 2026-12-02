@@ -400,6 +400,14 @@ export class MeetingService {
     });
   }
 
+  finishLiveRtcMeetings(now: number) {
+    this.store.transaction(() => {
+      const active = this.store.all<MeetingRow>(`SELECT m.* FROM meetings m JOIN rtc_apps a
+        ON a.id = m.app_id WHERE m.state = 'live' AND a.mode = 'volcengine'`);
+      for (const meeting of active) this.endRow(meeting, Math.min(now, meeting.ends_at ?? now), 'launcher');
+    });
+  }
+
   sweep(now: number) {
     return this.store.transaction(() => {
       const changed = new Set<string>();

@@ -19,6 +19,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     allowUnverifiedHardStop: env.RTC_ALLOW_UNVERIFIED_HARD_STOP === 'true',
     databasePath: env.DATABASE_PATH || './data/mathmeeting.sqlite',
     webDist: resolve(env.WEB_DIST || 'apps/web/dist'),
+    launchId: env.MATHMEETING_LAUNCH_ID,
     adminUsername: env.ADMIN_USERNAME?.trim() || 'admin',
     adminPassword: env.ADMIN_PASSWORD || '',
   } as const;

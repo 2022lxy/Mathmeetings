@@ -37,6 +37,7 @@ export function useRtc(id: string, active: boolean, onShareEnded: () => void) {
     let current = true
     let rtc: Client | undefined
     let renewAt: number | undefined
+    let expiryTimer: number | undefined
     let expiresAt: number | undefined
     let inFlight = false
     const path = meetingPath(id) + '/token'
@@ -67,14 +68,19 @@ export function useRtc(id: string, active: boolean, onShareEnded: () => void) {
         if (!rtc) setState('正在连接音视频')
         const { grant } = await api<{ grant: RtcGrant }>(path, {})
         if (!current) return
-        if (rtc) {
+        const renewing = rtc
+        if (renewing) {
           try {
-            await rtc.updateToken(grant.token)
+            await renewing.updateToken(grant.token)
           } catch {
-            await discardClient()
+            if (rtc === renewing) await discardClient()
           }
         }
         if (!current) return
+        if (grant.expiresAt <= Date.now()) throw new Error('收到的音视频授权已过期。')
+        window.clearTimeout(expiryTimer)
+        expiresAt = grant.expiresAt
+        expiryTimer = window.setTimeout(expire, grant.expiresAt - Date.now())
         if (!rtc) {
           const created = await createRtcClient(grant, {
             onShareEnded: () => { if (current && rtc) release.current() },
@@ -83,15 +89,16 @@ export function useRtc(id: string, active: boolean, onShareEnded: () => void) {
             onConnection: (value) => {
               if (!current) return
               setState(connectionLabels[value] ?? value)
-              if (value === 'token-expired' && !inFlight && (expiresAt ?? 0) > Date.now()) {
-                schedule(() => void update(), 0)
+              if (value === 'token-expired' && !inFlight && rtc) {
+                void discardClient().then(() => { if (current) schedule(() => void update(), 0) })
               }
             },
             onAutoplayBlocked: () => { if (current) setAutoplayBlocked(true) },
           })
-          if (!current) {
+          if (!current || grant.expiresAt <= Date.now()) {
             await created.leave().catch(() => undefined)
-            return
+            if (!current) return
+            throw new Error('音视频连接建立时授权已过期。')
           }
           rtc = created
           setClient(created)
@@ -99,16 +106,15 @@ export function useRtc(id: string, active: boolean, onShareEnded: () => void) {
         setMock(grant.mock)
         setState('已连接')
         setError('')
-        expiresAt = grant.expiresAt
         const remaining = grant.expiresAt - Date.now()
-        if (remaining <= 60000) schedule(expire, Math.max(0, remaining))
-        else schedule(() => void update(), Math.max(1000, remaining - 60000))
+        if (remaining > 60000) schedule(() => void update(), Math.max(1000, remaining - 60000))
       } catch (error) {
         if (!current) return
         setError(messageFrom(error))
         const refused = error instanceof ApiError &&
           ['MEETING_ENDED', 'MEETING_NOT_LIVE', 'BUDGET_EXCEEDED', 'RTC_HARD_STOP_UNVERIFIED', 'NO_RTC_APP'].includes(error.code ?? '')
         if (refused || isSessionError(error)) {
+          window.clearTimeout(expiryTimer)
           setState('已暂停音视频授权')
           await discardClient()
           return
@@ -128,6 +134,7 @@ export function useRtc(id: string, active: boolean, onShareEnded: () => void) {
     return () => {
       current = false
       window.clearTimeout(renewAt)
+      window.clearTimeout(expiryTimer)
       void discardClient()
     }
   }, [id, active])

@@ -1,5 +1,7 @@
 # MathMeeting
 
+**Windows 会议入口**。下载最新版并解压，双击 **双击启动会议.bat** 获取公网 HTTPS 页面，双击 **双击停止会议.bat** 停止。 [中文操作指南](docs/QUICK_START_ZH.md) · [20 人真实验收清单](docs/LIVE_ACCEPTANCE.md)
+
 [**开始 Mock 会议**](https://rawcdn.githack.com/2022lxy/Mathmeetings/c8bfe51dbc6899553605227fd0e65a09ac8421f3/docs/mock/index.html)
 
 打开即进入浏览器里的模拟会议，可体验聊天、举手和共享示例讲义。演示由 RawGitHack 加载此仓库的固定版本。

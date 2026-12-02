@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
+import { httpsOrigin, temporaryTunnel } from './public-tunnel.mjs';
+import { openLauncherControl, requestLauncherStop } from './launcher-control.mjs';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 
@@ -67,18 +69,24 @@ function supervise(command, args, options) {
     child.once('error', () => { running = false; resolve(1); });
   });
   return {
+    child,
     get running() { return running; },
     completion,
-    stop() { if (running) child.kill(); },
+    stop() {
+      if (!running) return;
+      if (child.connected) child.send('mathmeeting:shutdown', (error) => { if (error && running) child.kill(); });
+      else child.kill();
+    },
   };
 }
 
-async function healthy(origin, timeout, running) {
+async function healthy(origin, timeout, running, launchId) {
   const deadline = Date.now() + timeout;
   while (running() && Date.now() < deadline) {
     const response = await fetch(origin + '/api/health', { redirect: 'error', signal: AbortSignal.timeout(1000) })
       .catch(() => null);
-    const status = response?.ok ? await response.json().catch(() => null) : null;
+    const status = response?.ok && response.headers.get('x-mathmeeting-launch-id') === launchId
+      ? await response.json().catch(() => null) : null;
     if (status?.ok === true && running()) return true;
     await delay(250);
   }
@@ -86,11 +94,15 @@ async function healthy(origin, timeout, running) {
 }
 
 async function start() {
-  if (!existsSync(configPath) && existsSync(databasePath)) {
+  const online = process.argv.includes('--public');
+  const configured = online && existsSync('.env') ? parseEnv(readFileSync('.env', 'utf8')) : {};
+  const real = configured.RTC_MODE === 'volcengine';
+  if (!real && !existsSync(configPath) && existsSync(databasePath)) {
     throw new Error('已有 Mock 数据库，但找不到 .env.mock。请找回原 .env.mock，或将 data/mock.sqlite 移到其他位置后重新启动。');
   }
-  run(process.execPath, ['scripts/init.mjs', '--mock'], '无法生成 Mock 配置。');
-  const config = parseEnv(readFileSync(configPath, 'utf8'));
+  if (!real) run(process.execPath, ['scripts/init.mjs', '--mock'], '无法生成 Mock 配置。');
+  const config = real ? configured : parseEnv(readFileSync(configPath, 'utf8'));
+  const fixed = online && config.MEETING_FIXED_HTTPS_ORIGIN ? httpsOrigin(config.MEETING_FIXED_HTTPS_ORIGIN) : null;
   const port = Number(config.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('请在 .env.mock 中填写有效的 PORT，例如 PORT=3000。');
@@ -99,18 +111,32 @@ async function start() {
   const host = '127.0.0.1';
   const url = `http://${host}:${port}`;
   const vpn = process.argv.includes('--tailscale') ? tailnetAccess(url) : null;
-  const origin = vpn?.origin ?? url;
+  let origin = fixed ?? vpn?.origin ?? url;
   // Keep another launcher from installing or rebuilding this copy while this one prepares it.
   const reservedPort = createServer((socket) => socket.destroy());
-  await new Promise((resolve, reject) => {
-    reservedPort.once('error', (error) => {
-      reject(error.code === 'EADDRINUSE'
-        ? new Error(`端口 ${port} 已被占用。若 Mock 已经启动，请使用原窗口所显示的网址。也可以修改 .env.mock 的 PORT（如 3001）再试。`)
-        : error);
-    });
-    reservedPort.listen(port, host, resolve);
-  });
+  const launchId = randomUUID();
+  let server;
+  let relay;
+  let tunnel;
+  let stopping = false;
+  const running = () => !stopping && (server?.running ?? false) && (relay?.running ?? true);
+  const stop = () => {
+    stopping = true;
+    server?.stop();
+    relay?.stop();
+  };
+  const closeControl = await openLauncherControl(stop);
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
   try {
+    await new Promise((resolve, reject) => {
+      reservedPort.once('error', (error) => {
+        reject(error.code === 'EADDRINUSE'
+          ? new Error('会议端口已被占用。请先关闭原来的启动窗口。')
+          : error);
+      });
+      reservedPort.listen(port, host, resolve);
+    });
     const fingerprint = createHash('sha256')
       .update(readFileSync('package-lock.json'))
       .update(`${process.platform}/${process.arch}/${process.versions.node}`)
@@ -122,53 +148,52 @@ async function start() {
     }
     console.log('正在构建网页。');
     npm(['run', 'build'], '网页构建失败。请检查上方的构建错误。');
-  } finally {
+    if (stopping) return;
+    if (online && !fixed) {
+      console.log('正在申请临时 HTTPS 地址。');
+      tunnel = temporaryTunnel(port, supervise);
+      relay = tunnel.relay;
+      origin = await tunnel.origin();
+    }
+    if (stopping) return;
     await new Promise((resolve) => reservedPort.close(resolve));
-  }
 
-  const server = supervise(process.execPath, ['--import', 'tsx', 'apps/server/src/index.ts'], {
-    stdio: 'inherit',
-    env: {
-      ...process.env,
-      ...config,
-      HOST: host,
-      PORT: String(port),
-      APP_ORIGIN: origin,
-      DATABASE_PATH: databasePath,
-      WEB_DIST: 'apps/web/dist',
-      RTC_MODE: 'mock',
-      RTC_ALLOW_UNVERIFIED_HARD_STOP: 'false',
-      TRUST_PROXY: '0',
-    },
-  });
-  let relay;
-  let stopping = false;
-  const running = () => !stopping && server.running && (relay?.running ?? true);
-  const stop = () => {
-    stopping = true;
-    relay?.stop();
-    server.stop();
-  };
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
-
-  try {
-    if (!await healthy(url, 20_000, running)) {
+    server = supervise(process.execPath, ['--import', 'tsx', 'apps/server/src/index.ts'], {
+      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+      env: {
+        ...process.env,
+        ...config,
+        HOST: host,
+        PORT: String(port),
+        APP_ORIGIN: origin,
+        DATABASE_PATH: real ? config.DATABASE_PATH || 'data/mathmeeting.sqlite' : databasePath,
+        WEB_DIST: 'apps/web/dist',
+        RTC_MODE: real ? 'volcengine' : 'mock',
+        RTC_ALLOW_UNVERIFIED_HARD_STOP: real ? config.RTC_ALLOW_UNVERIFIED_HARD_STOP ?? 'false' : 'false',
+        TRUST_PROXY: '0',
+        MATHMEETING_LAUNCH_ID: launchId,
+      },
+    });
+    if (!await healthy(url, 20_000, running, launchId)) {
       if (stopping) return;
-      throw new Error('Mock 未能启动。请检查上方错误。');
+      throw new Error('会议服务未能启动。请检查上方错误。');
     }
     if (vpn) {
       console.log('正在启动 Tailscale 私有 HTTPS。首次使用时，请按 Tailscale 的提示开启 HTTPS。');
       // Foreground Serve is tied to this child process and does not persist on exit.
       relay = supervise(vpn.executable, vpn.args, { stdio: 'inherit' });
-      if (!await healthy(origin, 180_000, running)) {
+      if (!await healthy(origin, 180_000, running, launchId)) {
         if (stopping) return;
         throw new Error('暂时无法打开 Tailscale 会议地址。请检查上方提示，并确认 MagicDNS 和 HTTPS 已启用。');
       }
     }
+    if (online && !await healthy(origin, 35_000, running, launchId)) {
+      if (stopping) return;
+      throw new Error('HTTPS 会议地址检查失败，请检查网络或反向代理。');
+    }
     const loginUrl = origin + '/?page=host';
-    console.log(`Mock 已启动，浏览器地址为 ${loginUrl}`);
-    console.log('请用记事本打开 .env.mock，使用 ADMIN_USERNAME 和 ADMIN_PASSWORD 登录。');
+    console.log(`会议服务已启动，浏览器地址为 ${loginUrl}`);
+    console.log(real ? '请使用原有主持人账号登录。' : '请用记事本打开 .env.mock，使用 ADMIN_USERNAME 和 ADMIN_PASSWORD 登录。');
     if (vpn) console.log('登录后在主持人控制台复制邀请链接，发给有权访问这台电脑的 Tailscale 同学。');
     console.log('保留这个窗口以继续运行。按 Ctrl+C 停止。');
     if (windows) {
@@ -177,17 +202,26 @@ async function start() {
       browser.unref();
     }
     const exitCode = await Promise.race([server.completion, relay?.completion ?? server.completion]);
-    if (!stopping && (relay || exitCode !== 0)) throw new Error('Mock 或 Tailscale 服务已退出。');
+    if (!stopping && (relay || exitCode !== 0)) throw new Error('会议服务或隧道已退出。');
   } finally {
     stop();
-    await Promise.all([server.completion, relay?.completion]);
+    reservedPort.close();
+    try {
+      await Promise.all([server?.completion, relay?.completion, tunnel?.cleaned]);
+    } finally {
+      closeControl();
+    }
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
   }
 }
 
 try {
-  await start();
+  if (process.argv.includes('--stop')) {
+    console.log(await requestLauncherStop() ? '已发送停止请求。' : '这个项目没有正在运行的一键启动服务。');
+  } else {
+    await start();
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

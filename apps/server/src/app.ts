@@ -22,7 +22,7 @@ const noSecretHeaders = ['req.headers.cookie', 'req.headers.authorization', 'res
 const writeMethods = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 const rate = (max: number, timeWindow = '1 minute') => ({ config: { rateLimit: { max, timeWindow } } });
 
-export async function buildApp(config: ServerConfig) {
+export async function buildApp(config: ServerConfig, options: { finishRtcOnClose?: boolean } = {}) {
   const app = Fastify({
     logger: { level: 'warn', redact: noSecretHeaders },
     bodyLimit: 24_000,
@@ -146,8 +146,9 @@ export async function buildApp(config: ServerConfig) {
     for (const connection of connections.get(id) ?? []) sendSnapshot(id, connection);
   }
 
-  app.get('/api/health', async () => {
+  app.get('/api/health', async (_request, reply) => {
     store.get('SELECT 1');
+    if (config.launchId) reply.header('x-mathmeeting-launch-id', config.launchId);
     return { ok: true };
   });
   app.get('/api/auth/me', async (request) => ({ account: identity(request.cookies).account }));
@@ -322,7 +323,15 @@ export async function buildApp(config: ServerConfig) {
   app.addHook('onClose', async () => {
     clearInterval(timer);
     try {
-      await rtc.close();
+      try {
+        if (options.finishRtcOnClose && config.mode === 'volcengine') {
+          meetings.finishLiveRtcMeetings(nowMs());
+          await runVendor();
+          await runVendor();
+        }
+      } finally {
+        await rtc.close();
+      }
     } finally {
       store.db.close();
     }

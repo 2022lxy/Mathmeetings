@@ -9,6 +9,10 @@ if errorlevel 1 goto missing_node
 where npm.cmd >nul 2>&1 || goto missing_node
 if /i "%~1"=="--tailscale" (
   node "scripts\start-mock.mjs" --tailscale
+) else if /i "%~1"=="--public" (
+  node "scripts\start-mock.mjs" --public
+) else if /i "%~1"=="--stop" (
+  node "scripts\start-mock.mjs" --stop
 ) else (
   node "scripts\start-mock.mjs"
 )

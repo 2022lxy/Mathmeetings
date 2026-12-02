@@ -18,6 +18,7 @@ export function HostConsole({ onEnter }: { onEnter: (id: string, snapshot: Snaps
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
   const [revealedInvite, setRevealedInvite] = useState<string>()
+  const isHttps = window.location.protocol === 'https:'
   const app = apps.find((app) => app.id === appId)
 
   async function refresh() {
@@ -78,7 +79,8 @@ export function HostConsole({ onEnter }: { onEnter: (id: string, snapshot: Snaps
     try {
       await navigator.clipboard.writeText(link)
       setRevealedInvite(undefined)
-      setStatus('已复制邀请链接。会议密码请另行告知参会者。')
+      setStatus(isHttps ? '已复制 HTTPS 邀请链接。会议密码请另行告知参会者。'
+        : '已复制本机邀请链接。同学远程入会需先使用双击启动会议的 HTTPS 地址。')
     } catch {
       setRevealedInvite(link)
       setStatus('可手动复制下方邀请链接。')
@@ -149,7 +151,7 @@ export function HostConsole({ onEnter }: { onEnter: (id: string, snapshot: Snaps
                     })
                   }}>结束会议</button>
                 </>}
-                {meeting.state !== 'ended' && <button className="button small secondary" disabled={busy} onClick={() => void copy(meeting.id)}>复制邀请链接</button>}
+                {meeting.state !== 'ended' && <button className="button small secondary" disabled={busy} onClick={() => void copy(meeting.id)}>{isHttps ? '复制 HTTPS 邀请链接' : '复制邀请链接'}</button>}
               </div>
             </li>)}
           </ul>
