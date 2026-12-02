@@ -1,5 +1,9 @@
 # MathMeeting
 
+[**开始 Mock 会议**](https://rawcdn.githack.com/2022lxy/Mathmeetings/c8bfe51dbc6899553605227fd0e65a09ac8421f3/docs/mock/index.html)
+
+打开即进入浏览器里的模拟会议，可体验聊天、举手和共享示例讲义。演示由 RawGitHack 加载此仓库的固定版本。
+
 面向科研讨论班、学术报告和课题组交流的中文 Web 会议系统。参会者通过邀请链接、昵称和可选密码入会。会议室以单路报告屏幕为主，支持多人语音、文字聊天、举手、等候室和主持人交接。
 
 当前版本默认使用 Mock，可在普通电脑上体验会务和费用保护。火山引擎 Web RTC 已接入，真实音视频及长会测试的状态见 [测试报告](docs/TEST_REPORT.md)。
