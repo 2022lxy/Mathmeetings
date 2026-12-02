@@ -32,18 +32,23 @@ export function temporaryTunnel(port, supervise) {
   const directory = mkdtempSync(join(tmpdir(), 'mathmeeting-ssh-'));
   try {
     writeFileSync(join(directory, 'known_hosts'), key + '\n', { mode: 0o600 });
+    writeFileSync(join(directory, 'ssh_config'), '');
     const relay = supervise('ssh', [
-      '-F', 'none', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+      '-F', 'ssh_config', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
       '-o', 'UserKnownHostsFile=known_hosts', '-o', 'GlobalKnownHostsFile=none',
       '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'PubkeyAuthentication=no',
       '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=12',
       '-o', 'ServerAliveInterval=15', '-R', '80:127.0.0.1:' + port, 'nokey@' + service,
     ], { cwd: directory, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let address;
+    let diagnostic = '';
+    relay.child.once('error', (error) => { diagnostic = error.message; });
     for (const stream of [relay.child.stdout, relay.child.stderr]) {
       let output = '';
       stream.setEncoding('utf8').on('data', (chunk) => {
         output = (output + chunk).slice(-8192);
+        const lines = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split(/[\r\n]+/);
+        diagnostic = lines.filter((line) => /denied|failed|error|closed|refused|reset|timed out|cannot|could not|bad configuration|not accessible/i.test(line)).at(-1)?.slice(0, 300) || diagnostic;
         address ??= output.match(/https:\/\/[a-z0-9-]+\.lhr\.life(?=\/|[\s\x1b]|$)/i)?.[0];
       });
     }
@@ -57,7 +62,8 @@ export function temporaryTunnel(port, supervise) {
           if (address) return httpsOrigin(address);
           await delay(200);
         }
-        throw new Error('没有收到临时 HTTPS 地址。请检查 SSH 网络或稍后重试。');
+        const reason = diagnostic || (relay.running ? '等待 30 秒后仍未识别到会议网址。' : 'SSH 连接已经关闭，服务没有返回会议网址。');
+        throw new Error('申请公网会议链接失败。' + reason + '\n可以将主持电脑连接手机热点，再双击启动会议。');
       },
     };
   } catch (error) {
