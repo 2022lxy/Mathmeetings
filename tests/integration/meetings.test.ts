@@ -204,3 +204,31 @@ it('ends live meetings and preserves the audit trail when their budget is lowere
   const audit = (await get('/api/admin/audit', host)).json<{ events: Array<{ action: string; target: string }> }>();
   expect(audit.events).toContainEqual(expect.objectContaining({ action: 'meeting.stop.budget', target: meeting.id }));
 });
+
+it('opens a launched room as its designated host without granting an account login', async () => {
+  const path = await createRoom({ waitingRoom: true });
+  await post(path + '/start', {}, host);
+  const joined = await post(path + '/join', { nickname: '主持人' });
+  const guestCookie = cookieFrom(joined);
+  const memberId = joined.json().snapshot.self.id;
+  await post(path + '/manage', { action: 'admit', memberId }, host);
+  await post(path + '/manage', { action: 'transfer', memberId }, host);
+  const ticket = randomBytes(32).toString('base64url');
+  expect((await post('/api/launcher/enter', { ticket })).statusCode).toBe(404);
+  await app.close();
+  let pending = true;
+  app = await buildApp(config, { consumeEntry(value) {
+    if (!pending || value !== ticket) return;
+    pending = false;
+    return { room: path.split('/').at(-1)!, guestToken: guestCookie.split('=')[1] };
+  } });
+  const crossSite = await app.inject({ method: 'POST', url: '/api/launcher/enter',
+    payload: { ticket }, headers: { origin: 'https://example.net' } });
+  expect(crossSite.statusCode).toBe(403);
+  const claimed = await post('/api/launcher/enter', { ticket });
+  expect(claimed.statusCode).toBe(200);
+  const browserCookie = cookieFrom(claimed);
+  expect((await get(path + '/session', browserCookie)).json().snapshot.self.role).toBe('host');
+  expect((await get('/api/admin/apps', browserCookie)).statusCode).toBe(401);
+  expect((await post('/api/launcher/enter', { ticket })).statusCode).toBe(403);
+});

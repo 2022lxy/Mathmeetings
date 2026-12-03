@@ -1,0 +1,12 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MathMeeting · 首次开会设置</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;color:#132b33;max-width:38rem;margin:3rem auto;padding:0 1rem}label{display:block;margin:1rem 0}input:not([type=checkbox]){display:block;padding:.5rem;width:min(95%,28rem);font:inherit}button{background:#155766;color:white;padding:.65rem 1rem;border:0;border-radius:.4rem;font:inherit}a{color:#155766}</style>
+<h1>首次开会设置</h1><p>在<a href="https://console.volcengine.com/rtc/listRTC" target="_blank" rel="noreferrer">火山引擎 RTC 应用管理</a>打开专用应用，复制以下两项。此设置页只在主持人电脑打开。</p>
+<form method="post" autocomplete="off">
+<label>AppID<input name="appId" minlength="24" maxlength="24" required></label>
+<label>RTC AppKey<input name="key" type="password" minlength="8" maxlength="256" required></label>
+<label>每场人数上限（含主持人）<input name="seats" type="number" min="2" max="100" value="2" required></label>
+<label>每场时长（分钟）<input name="minutes" type="number" min="1" max="360" value="3" required></label>
+<label>本月起每月批准的安全预算（人分钟）<input name="budget" type="number" min="1" max="8000" required></label>
+<p>请按火山账号实际可用额度填写。2 人 × 3 分钟需预留 8 人分钟（含到期余量）。屏幕共享可能单独计费，本地分钟估算无法保证账单金额。当前版本尚待验证火山侧强制停会。</p>
+<label><input name="approved" type="checkbox" required> 我有权使用该应用，已确认费用和上述预算，授权本机每次双击时按以上设置开始真实 RTC 会议。</label>
+<button>保存设置并开始会议</button></form></html>

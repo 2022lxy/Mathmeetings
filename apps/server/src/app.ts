@@ -22,7 +22,7 @@ const noSecretHeaders = ['req.headers.cookie', 'req.headers.authorization', 'res
 const writeMethods = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 const rate = (max: number, timeWindow = '1 minute') => ({ config: { rateLimit: { max, timeWindow } } });
 
-export async function buildApp(config: ServerConfig, options: { finishRtcOnClose?: boolean } = {}) {
+export async function buildApp(config: ServerConfig, options: { finishRtcOnClose?: boolean; consumeEntry?: (ticket: string) => { guestToken: string; room: string } | undefined } = {}) {
   const app = Fastify({
     logger: { level: 'warn', redact: noSecretHeaders },
     bodyLimit: 24_000,
@@ -151,6 +151,19 @@ export async function buildApp(config: ServerConfig, options: { finishRtcOnClose
     if (config.launchId) reply.header('x-mathmeeting-launch-id', config.launchId);
     return { ok: true };
   });
+  if (options.consumeEntry) {
+    app.post('/api/launcher/enter', rate(30), async (request, reply) => {
+      const ticket = word(object(request.body).ticket, '主持人入口', 43, 43);
+      const entry = options.consumeEntry?.(ticket);
+      const session = entry && getSession(entry.guestToken, false);
+      if (!entry || !session || meetings.row(entry.room).state !== 'live' ||
+          meetings.snapshot(entry.room, { account: null, guestId: session.id }).self.role !== 'host') {
+        throw new ApiError(403, 'LAUNCH_EXPIRED', '主持人入口已使用或过期。');
+      }
+      reply.setCookie(GUEST_COOKIE, entry.guestToken, { ...cookieOptions, maxAge: GUEST_TTL / 1000 });
+      return { room: entry.room };
+    });
+  }
   app.get('/api/auth/me', async (request) => ({ account: identity(request.cookies).account }));
   app.post('/api/auth/login', rate(8), async (request, reply) => {
     const data = object(request.body);

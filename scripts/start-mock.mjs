@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { httpsOrigin, temporaryTunnel } from './public-tunnel.mjs';
+import { enableRtc, firstSetup, savedMeeting, startInstant } from './instant-meeting.mjs';
 import { cloudflareTunnel } from './cloudflare-tunnel.mjs';
 import { openLauncherControl, requestLauncherStop } from './launcher-control.mjs';
 
@@ -94,10 +95,49 @@ async function healthy(origin, timeout, running, launchId) {
   return false;
 }
 
+function openBrowser(url) {
+  const browser = spawn(windows ? 'explorer.exe' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
+  browser.on('error', () => console.error('无法自动打开浏览器。请检查系统的默认浏览器。'));
+  browser.unref();
+}
+
 async function start() {
-  const online = process.argv.includes('--public');
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  const closeControl = await openLauncherControl(stop);
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    await runLauncher(controller.signal);
+  } finally {
+    closeControl();
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+  }
+}
+
+async function runLauncher(signal) {
+  const instant = process.argv.includes('--instant');
+  const online = instant || process.argv.includes('--public');
+  let setup;
+  let profile;
+  if (instant) {
+    profile = savedMeeting();
+    if (!existsSync('.env') && (profile || existsSync('data/mathmeeting.sqlite'))) {
+      throw new Error('已有真实会议数据，请先恢复同一份 .env。');
+    }
+    run(process.execPath, ['scripts/init.mjs'], '无法生成真实会议配置。');
+    if (!profile) {
+      console.log('正在打开首次设置页，请在主持人电脑的浏览器里完成设置。');
+      setup = await firstSetup(openBrowser, signal);
+      enableRtc();
+    }
+  }
   const configured = online && existsSync('.env') ? parseEnv(readFileSync('.env', 'utf8')) : {};
   const real = configured.RTC_MODE === 'volcengine';
+  if (instant && (!real || configured.RTC_ALLOW_UNVERIFIED_HARD_STOP !== 'true')) {
+    throw new Error('真实 RTC 功能或试验授权已关闭。请核对 .env 的真实 RTC 配置。');
+  }
   if (!real && !existsSync(configPath) && existsSync(databasePath)) {
     throw new Error('已有 Mock 数据库，但找不到 .env.mock。请找回原 .env.mock，或将 data/mock.sqlite 移到其他位置后重新启动。');
   }
@@ -120,7 +160,6 @@ async function start() {
     response.writeHead(200, { 'content-type': 'application/json', 'x-mathmeeting-launch-id': launchId });
     response.end('{"ok":true}');
   });
-  const stopSignal = new AbortController();
   let server;
   let relay;
   let tunnel;
@@ -128,13 +167,11 @@ async function start() {
   const running = () => !stopping && (server?.running ?? false) && (relay?.running ?? true);
   const stop = () => {
     stopping = true;
-    stopSignal.abort();
     server?.stop();
     relay?.stop();
   };
-  const closeControl = await openLauncherControl(stop);
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  signal.throwIfAborted();
+  signal.addEventListener('abort', stop, { once: true });
   try {
     await new Promise((resolve, reject) => {
       reservedPort.once('error', (error) => {
@@ -160,7 +197,7 @@ async function start() {
       console.log('正在申请临时 HTTPS 地址。');
       for (const openTunnel of [temporaryTunnel, cloudflareTunnel]) {
         try {
-          tunnel = await openTunnel(port, supervise, stopSignal.signal);
+          tunnel = await openTunnel(port, supervise, signal);
           relay = tunnel.relay;
           if (stopping) return;
           origin = await tunnel.origin();
@@ -195,6 +232,7 @@ async function start() {
         RTC_ALLOW_UNVERIFIED_HARD_STOP: real ? config.RTC_ALLOW_UNVERIFIED_HARD_STOP ?? 'false' : 'false',
         TRUST_PROXY: '0',
         MATHMEETING_LAUNCH_ID: launchId,
+        MATHMEETING_INSTANT: instant ? '1' : '0',
       },
     });
     if (!await healthy(url, 20_000, running, launchId)) {
@@ -214,28 +252,28 @@ async function start() {
       if (stopping) return;
       throw new Error('HTTPS 会议地址检查失败，请检查网络或反向代理。');
     }
-    const loginUrl = origin + '/?page=host';
-    console.log(`会议服务已启动，浏览器地址为 ${loginUrl}`);
-    console.log(real ? '请使用原有主持人账号登录。' : '请用记事本打开 .env.mock，使用 ADMIN_USERNAME 和 ADMIN_PASSWORD 登录。');
-    if (vpn) console.log('登录后在主持人控制台复制邀请链接，发给有权访问这台电脑的 Tailscale 同学。');
-    console.log('保留这个窗口以继续运行。按 Ctrl+C 停止。');
-    if (windows) {
-      const browser = spawn('explorer.exe', [loginUrl], { detached: true, stdio: 'ignore' });
-      browser.on('error', () => console.log('请把上面的网址复制到浏览器打开。'));
-      browser.unref();
+    if (instant) {
+      const entry = await startInstant(url, origin, config, profile, setup);
+      const ticket = randomBytes(32).toString('base64url');
+      await new Promise((resolve, reject) => server.child.send({ ...entry, kind: 'host-entry', ticket },
+        error => error ? reject(error) : resolve()));
+      console.log('会议已开始。学生邀请链接：' + origin + '/?meeting=' + entry.room);
+      openBrowser(origin + '/#host-entry=' + ticket);
+    } else {
+      const loginUrl = origin + '/?page=host';
+      console.log(`会议服务已启动，浏览器地址为 ${loginUrl}`);
+      console.log(real ? '请使用原有主持人账号登录。' : '请用记事本打开 .env.mock，使用 ADMIN_USERNAME 和 ADMIN_PASSWORD 登录。');
+      if (vpn) console.log('登录后在主持人控制台复制邀请链接，发给有权访问这台电脑的 Tailscale 同学。');
+      if (windows) openBrowser(loginUrl);
     }
+    console.log('保留这个窗口以继续运行。按 Ctrl+C 停止。');
     const exitCode = await Promise.race([server.completion, relay?.completion ?? server.completion]);
     if (!stopping && (relay || exitCode !== 0)) throw new Error('会议服务或隧道已退出。');
   } finally {
     stop();
     reservedPort.close();
-    try {
-      await Promise.all([server?.completion, relay?.completion, tunnel?.cleaned]);
-    } finally {
-      closeControl();
-    }
-    process.removeListener('SIGINT', stop);
-    process.removeListener('SIGTERM', stop);
+    signal.removeEventListener('abort', stop);
+    await Promise.all([server?.completion, relay?.completion, tunnel?.cleaned]);
   }
 }
 
