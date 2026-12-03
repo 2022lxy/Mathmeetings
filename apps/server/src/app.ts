@@ -22,7 +22,11 @@ const noSecretHeaders = ['req.headers.cookie', 'req.headers.authorization', 'res
 const writeMethods = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 const rate = (max: number, timeWindow = '1 minute') => ({ config: { rateLimit: { max, timeWindow } } });
 
-export async function buildApp(config: ServerConfig, options: { finishRtcOnClose?: boolean; consumeEntry?: (ticket: string) => { guestToken: string; room: string } | undefined } = {}) {
+export async function buildApp(config: ServerConfig, options: {
+  finishRtcOnClose?: boolean;
+  consumeEntry?: (ticket: string) => { guestToken: string; room: string } | undefined;
+  onHostSession?: (room: string, guestToken: string | undefined) => void;
+} = {}) {
   const app = Fastify({
     logger: { level: 'warn', redact: noSecretHeaders },
     bodyLimit: 24_000,
@@ -56,7 +60,7 @@ export async function buildApp(config: ServerConfig, options: { finishRtcOnClose
       reply.header('Cache-Control', 'no-store');
       if ((writeMethods.has(request.method) || request.headers.upgrade?.toLowerCase() === 'websocket') &&
         request.headers.origin !== config.origin) {
-        throw new ApiError(403, 'ORIGIN_INVALID', '请求来源未获授权。');
+        throw new ApiError(403, 'ORIGIN_INVALID', '登录或操作请求的来源与本次会议地址不符。请从本次启动窗口或最新的邀请链接进入。');
       }
     }
   });
@@ -164,7 +168,7 @@ export async function buildApp(config: ServerConfig, options: { finishRtcOnClose
       return { room: entry.room };
     });
   }
-  app.get('/api/auth/me', async (request) => ({ account: identity(request.cookies).account }));
+  app.get('/api/auth/me', async (request) => ({ account: identity(request.cookies).account, origin: config.origin }));
   app.post('/api/auth/login', rate(8), async (request, reply) => {
     const data = object(request.body);
     const name = word(data.username, '账号', 1, 48);
@@ -238,7 +242,14 @@ export async function buildApp(config: ServerConfig, options: { finishRtcOnClose
     publish(id);
     return { snapshot };
   });
-  app.get('/api/meetings/:id/session', async (request) => ({ snapshot: meetings.snapshot(idFrom(request), identity(request.cookies)) }));
+  app.get('/api/meetings/:id/session', async (request) => {
+    const id = idFrom(request);
+    const snapshot = meetings.snapshot(id, identity(request.cookies));
+    if (snapshot.meeting.state === 'live' && snapshot.self.role === 'host' && snapshot.self.status === 'active') {
+      options.onHostSession?.(id, request.cookies[GUEST_COOKIE]);
+    }
+    return { snapshot };
+  });
   app.post('/api/meetings/:id/token', rate(70), async (request) =>
     ({ grant: meetings.token(idFrom(request), identity(request.cookies)) }));
   app.post('/api/meetings/:id/heartbeat', async (request) =>

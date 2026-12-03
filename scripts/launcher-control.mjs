@@ -11,11 +11,15 @@ const id = createHash('sha256').update(windows ? root.toLowerCase() : root).dige
 const endpoint = windows ? '\\\\.\\pipe\\mathmeeting-' + id
   : process.platform === 'linux' ? '\0mathmeeting-' + id : join(tmpdir(), 'mathmeeting-' + id + '.sock');
 
-export async function openLauncherControl(stop) {
+export async function openLauncherControl(stop, reopen) {
   const control = createServer((socket) => {
     socket.on('error', () => {});
     socket.setTimeout(2000, () => socket.destroy());
     socket.once('data', (data) => {
+      if (data.toString() === 'mathmeeting:open\n' && reopen) {
+        reopen();
+        return socket.end('ok\n');
+      }
       if (data.toString() !== 'mathmeeting:stop\n') {
         socket.destroy();
         return;
@@ -26,17 +30,17 @@ export async function openLauncherControl(stop) {
   });
   await new Promise((resolve, reject) => {
     control.once('error', (error) => reject(error.code === 'EADDRINUSE'
-      ? new Error('这个项目已经启动。请使用原窗口，或先双击停止会议。')
+      ? Object.assign(new Error('这个项目已经启动。请使用原窗口，或先双击停止会议。'), { code: 'EADDRINUSE' })
       : error));
     control.listen(endpoint, resolve);
   });
   return () => control.close();
 }
 
-export function requestLauncherStop() {
+export function requestLauncherAction(action) {
   return new Promise((resolve, reject) => {
-    const socket = createConnection(endpoint, () => socket.write('mathmeeting:stop\n'));
-    socket.setTimeout(3000, () => socket.destroy(new Error('停止请求超时，请检查原启动窗口。')));
+    const socket = createConnection(endpoint, () => socket.write('mathmeeting:' + action + '\n'));
+    socket.setTimeout(3000, () => socket.destroy(new Error('启动器请求超时，请检查原启动窗口。')));
     socket.on('error', (error) => {
       if (['ENOENT', 'ECONNREFUSED'].includes(error.code)) resolve(false);
       else reject(error);
@@ -44,8 +48,8 @@ export function requestLauncherStop() {
     socket.once('data', (data) => {
       socket.end();
       if (data.toString() === 'ok\n') resolve(true);
-      else reject(new Error('未收到有效的停止回执。'));
+      else reject(new Error('未收到有效的启动器回执。'));
     });
-    socket.once('end', () => reject(new Error('停止连接提前关闭。')));
+    socket.once('end', () => reject(new Error('启动器连接提前关闭。')));
   });
 }

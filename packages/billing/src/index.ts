@@ -124,7 +124,7 @@ export class BillingGuard {
     for (const month of billingMonths(reservation)) {
       const committed = this.totals(appId, month, now).committedMinutes;
       if (committed + provisionedMinutes(reservation, month) > limit(policy)) {
-        throw new BillingError(`${month.label} 月度预算不足，请缩短会议时长或减少参会人数`);
+        throw new BillingError(`${month.label} 月度预算不足：本场需预留 ${provisionedMinutes(reservation, month)} 人分钟，剩余 ${Math.max(0, limit(policy) - committed)} 人分钟。请核对月度用量与预算`);
       }
     }
     this.db.prepare(`

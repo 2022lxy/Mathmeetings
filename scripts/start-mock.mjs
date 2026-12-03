@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -7,9 +7,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { httpsOrigin, temporaryTunnel } from './public-tunnel.mjs';
+import { openHostStartPage } from './host-start-page.mjs';
 import { enableRtc, firstSetup, savedMeeting, startInstant } from './instant-meeting.mjs';
 import { cloudflareTunnel } from './cloudflare-tunnel.mjs';
-import { openLauncherControl, requestLauncherStop } from './launcher-control.mjs';
+import { openLauncherControl, requestLauncherAction } from './launcher-control.mjs';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 
@@ -25,9 +26,9 @@ function run(command, args, failure) {
   if (result.status !== 0) throw new Error(failure);
 }
 
-function npm(args, failure) {
-  if (windows) run(commandPrompt, ['/d', '/c', 'npm.cmd', ...args], failure);
-  else run('npm', args, failure);
+async function npm(args, failure) {
+  const task = supervise(windows ? commandPrompt : 'npm', windows ? ['/d', '/c', 'npm.cmd', ...args] : args, { stdio: 'inherit' });
+  if (await task.completion !== 0) throw new Error(failure);
 }
 
 function tailnetAccess(localUrl) {
@@ -104,20 +105,38 @@ function openBrowser(url) {
 async function start() {
   const controller = new AbortController();
   const stop = () => controller.abort();
-  const closeControl = await openLauncherControl(stop);
+  const instant = process.argv.includes('--instant');
+  let page;
+  let closeControl;
+  if (instant && await requestLauncherAction('open')) return;
+  try {
+    closeControl = await openLauncherControl(stop, instant ? () => { if (page) openBrowser(page.url); } : undefined);
+  } catch (error) {
+    if (instant && ['EADDRINUSE', 'EACCES'].includes(error.code) && await requestLauncherAction('open')) {
+      console.log('已请求重开本机主持人启动页，请保留原启动窗口。');
+      return;
+    }
+    throw error;
+  }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    await runLauncher(controller.signal);
+    if (instant) {
+      page = await openHostStartPage();
+      console.log('主持人本机启动页（可复制到这台电脑的浏览器）：' + page.url);
+      openBrowser(page.url);
+    }
+    await runLauncher(controller.signal, page);
   } finally {
+    page?.close();
     closeControl();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
   }
 }
 
-async function runLauncher(signal) {
-  const instant = process.argv.includes('--instant');
+async function runLauncher(signal, page) {
+  const instant = Boolean(page);
   const online = instant || process.argv.includes('--public');
   let setup;
   let profile;
@@ -129,7 +148,8 @@ async function runLauncher(signal) {
     run(process.execPath, ['scripts/init.mjs'], '无法生成真实会议配置。');
     if (!profile) {
       console.log('正在打开首次设置页，请在主持人电脑的浏览器里完成设置。');
-      setup = await firstSetup(openBrowser, signal);
+      setup = await firstSetup(page.setup, signal);
+      page.setup(undefined);
       enableRtc();
     }
   }
@@ -187,11 +207,12 @@ async function runLauncher(signal) {
       .digest('hex');
     if (!existsSync(installStamp) || readFileSync(installStamp, 'utf8') !== fingerprint) {
       console.log('正在安装依赖，首次运行需要联网。');
-      npm(['ci', '--include=dev', '--no-audit', '--no-fund'], '安装依赖失败。请检查上方的 npm 错误。');
+      await npm(['ci', '--include=dev', '--no-audit', '--no-fund'], '安装依赖失败。请检查上方的 npm 错误。');
       writeFileSync(installStamp, fingerprint);
     }
     console.log('正在构建网页。');
-    npm(['run', 'build'], '网页构建失败。请检查上方的构建错误。');
+    if (stopping) return;
+    await npm(['run', 'build'], '网页构建失败。请检查上方的构建错误。');
     if (stopping) return;
     if (online && !fixed) {
       console.log('正在申请临时 HTTPS 地址。');
@@ -254,11 +275,22 @@ async function runLauncher(signal) {
     }
     if (instant) {
       const entry = await startInstant(url, origin, config, profile, setup);
-      const ticket = randomBytes(32).toString('base64url');
-      await new Promise((resolve, reject) => server.child.send({ ...entry, kind: 'host-entry', ticket },
+      const invitation = origin + '/?meeting=' + entry.room;
+      server.child.on('message', message => {
+        if (message?.kind === 'host-ticket') page.ready(origin + '/#host-entry=' + message.ticket);
+        if (message === 'host-entered') {
+          page.entered();
+          console.log('主持人已进入，可以邀请同学。学生邀请链接：' + invitation);
+        }
+        if (message === 'host-timeout') {
+          stopping = true;
+          process.exitCode = 1;
+          console.log('本次会议已结束，请重新双击开始会议。');
+        }
+      });
+      console.log('会议已创建，等待主持人进入。请在本机启动页点“进入本次会议”。');
+      await new Promise((resolve, reject) => server.child.send({ ...entry, kind: 'host-entry' },
         error => error ? reject(error) : resolve()));
-      console.log('会议已开始。学生邀请链接：' + origin + '/?meeting=' + entry.room);
-      openBrowser(origin + '/#host-entry=' + ticket);
     } else {
       const loginUrl = origin + '/?page=host';
       console.log(`会议服务已启动，浏览器地址为 ${loginUrl}`);
@@ -279,7 +311,7 @@ async function runLauncher(signal) {
 
 try {
   if (process.argv.includes('--stop')) {
-    console.log(await requestLauncherStop() ? '已发送停止请求。' : '这个项目没有正在运行的一键启动服务。');
+    console.log(await requestLauncherAction('stop') ? '已发送停止请求。' : '这个项目没有正在运行的一键启动服务。');
   } else {
     await start();
   }

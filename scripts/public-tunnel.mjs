@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const service = 'localhost.run';
@@ -16,10 +17,10 @@ export function httpsOrigin(value) {
   return url.origin;
 }
 
-export function temporaryTunnel(port, supervise) {
-  const scan = spawnSync('ssh-keyscan', ['-T', '5', '-t', 'ed25519', service], {
-    encoding: 'utf8', timeout: 9000, windowsHide: true,
-  });
+export async function temporaryTunnel(port, supervise, signal) {
+  const scan = await promisify(execFile)('ssh-keyscan', ['-T', '5', '-t', 'ed25519', service], {
+    encoding: 'utf8', timeout: 9000, windowsHide: true, signal,
+  }).catch(error => ({ error, stdout: '' }));
   if (scan.error?.code === 'ENOENT') throw new Error('请在 Windows 启用 OpenSSH 客户端后重试。');
   const key = scan.stdout?.split(/\r?\n/).find((line) => {
     const [host, algorithm, encoded] = line.split(/\s+/);

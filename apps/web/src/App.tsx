@@ -11,6 +11,7 @@ import { Room } from './Room'
 
 export function App() {
   const [location, setLocation] = useState(currentLocation)
+  const [registeredOrigin, setRegisteredOrigin] = useState<string>()
   const [account, setAccount] = useState<Account | null | undefined>(undefined)
   const [entry, setEntry] = useState<{ room: string; snapshot: Snapshot }>()
   const [theme, setTheme] = useState(() => {
@@ -31,10 +32,15 @@ export function App() {
   }, [theme])
 
   useEffect(() => {
-    api<{ account: Account | null }>('/api/auth/me')
-      .then(({ account }) => setAccount(account))
+    api<{ account: Account | null; origin: string }>('/api/auth/me')
+      .then(({ account, origin }) => {
+        setRegisteredOrigin(origin)
+        setAccount(account)
+      })
       .catch(() => setAccount(null))
   }, [])
+
+  const correctOrigin = registeredOrigin === window.location.origin
 
   const joining = (room: string, initial: Snapshot) => {
     setEntry({ room, snapshot: initial })
@@ -70,8 +76,15 @@ export function App() {
       {(location.page === 'host' || location.page === 'admin') && (
         <main className="page console-page">
           {account === undefined && <p role="status">正在加载会话…</p>}
-          {account === null && <Login key={location.page} admin={location.page === 'admin'} onLogin={setAccount} />}
-          {account && <>
+          {registeredOrigin && !correctOrigin && <section className="panel login-panel">
+            <h1>请从本次会议地址登录</h1>
+            <p>当前打开的是 {window.location.origin}，本次服务登记的地址是 {registeredOrigin}。</p>
+            <a className="button primary" href={registeredOrigin + '/?page=' + location.page}>打开正确的登录页</a>
+            <p>使用“开始会议.bat”的主持人可直接回到本机启动页，点“进入本次会议”。</p>
+          </section>}
+          {account === null && !registeredOrigin && <Notice error>无法确认本次会议地址。请检查启动窗口并刷新页面。</Notice>}
+          {account === null && correctOrigin && <Login key={location.page} admin={location.page === 'admin'} onLogin={setAccount} />}
+          {account && correctOrigin && <>
             <div className="console-toolbar">
               <span className="muted">已登录 · {account.username}</span>
               <button className="button small secondary" onClick={async () => {

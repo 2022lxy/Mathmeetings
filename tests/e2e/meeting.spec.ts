@@ -55,3 +55,13 @@ test('host admits a guest, exchanges chat, grants sharing, and ends the meeting'
     await guestContext.close();
   }
 });
+
+test('offers the configured console before asking for any password on a URL alias', async ({ page, baseURL }) => {
+  const alias = new URL('/?page=host', baseURL);
+  alias.hostname = 'localhost';
+  await page.goto(alias.href);
+  await expect(page.getByRole('link', { name: '打开正确的登录页' })).toHaveAttribute('href', baseURL + '/?page=host');
+  await expect(page.getByLabel('密码', { exact: true })).toHaveCount(0);
+  await page.getByRole('link', { name: '打开正确的登录页' }).click();
+  await expect(page.getByRole('heading', { name: '主持人登录' })).toBeVisible();
+});

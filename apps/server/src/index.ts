@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { buildApp } from './app.ts';
 import { readConfig } from './config.ts';
@@ -8,15 +9,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const config = readConfig(process.env);
     const managed = typeof process.send === 'function';
-    let entry: { ticket: string; room: string; guestToken: string; until: number } | undefined;
+    let entry: { room: string; guestToken: string } | undefined;
+    let ticket = '';
+    let entered = false;
+    const issueTicket = () => {
+      ticket = randomBytes(32).toString('base64url');
+      if (process.connected) process.send?.({ kind: 'host-ticket', ticket });
+    };
     const instant = managed && process.env.MATHMEETING_INSTANT === '1';
     const app = await buildApp(config, {
       finishRtcOnClose: managed,
-      consumeEntry: instant ? (ticket) => {
-        if (!entry || entry.ticket !== ticket || entry.until < Date.now()) return;
-        const claimed = entry;
-        entry = undefined;
-        return claimed;
+      consumeEntry: instant ? (submitted) => {
+        if (!entry || ticket !== submitted) return;
+        issueTicket();
+        return entry;
+      } : undefined,
+      onHostSession: instant ? (room, guestToken) => {
+        if (!entry || entered || room !== entry.room || entry.guestToken !== guestToken) return;
+        entered = true;
+        if (process.connected) process.send?.('host-entered');
       } : undefined,
     });
     let closing = false;
@@ -34,21 +45,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.once('disconnect', shutdown);
       process.on('message', (message) => {
         if (message === 'mathmeeting:shutdown') return shutdown();
-        if (instant && typeof message === 'object' && message && 'kind' in message && message.kind === 'host-entry' &&
-            'ticket' in message && typeof message.ticket === 'string' && 'room' in message && typeof message.room === 'string' &&
+        if (instant && !entry && typeof message === 'object' && message && 'kind' in message && message.kind === 'host-entry' &&
+            'room' in message && typeof message.room === 'string' &&
             'guestToken' in message && typeof message.guestToken === 'string') {
-          const pending = { ticket: message.ticket, room: message.room, guestToken: message.guestToken, until: Date.now() + 120000 };
-          entry = pending;
+          entry = { room: message.room, guestToken: message.guestToken };
+          issueTicket();
           setTimeout(() => {
-            if (entry !== pending) return;
-            console.error('主持人入口在两分钟内无人打开，正在结束本次会议。');
+            if (entered || closing) return;
+            entry = undefined;
+            if (process.connected) process.send?.('host-timeout');
             shutdown();
           }, 120000).unref();
         }
       });
     }
     const address = await app.listen({ host: config.host, port: config.port });
-    process.stdout.write('MathMeeting ' + address + '\n');
+    process.stdout.write((managed ? '本机服务地址（主持人请使用启动页）：' : 'MathMeeting ') + address + '\n');
   } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : '启动失败') + '\n');
     process.exitCode = 1;
