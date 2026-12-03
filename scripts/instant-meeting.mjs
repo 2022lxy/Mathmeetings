@@ -21,7 +21,8 @@ export async function firstSetup(open, signal) {
   let origin;
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    // A no-referrer policy also hides Origin on native form POSTs in Chromium.
+    res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
     if ('http://' + req.headers.host !== origin || req.url !== '/' + secret) return res.writeHead(404).end();

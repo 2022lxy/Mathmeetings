@@ -15,7 +15,7 @@ test('host admits a guest, exchanges chat, grants sharing, and ends the meeting'
     await page.getByRole('button', { name: '创建会议', exact: true }).click();
     await page.getByRole('button', { name: '开始会议' }).click();
     await page.getByRole('button', { name: '进入会议' }).click();
-    await expect(page.getByRole('heading', { name: '数学公式共享验收' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '数学公式共享验收', level: 1 })).toBeVisible();
     const room = new URL(page.url()).searchParams.get('meeting');
     expect(room).toMatch(/^[a-f0-9]{32}$/);
 
