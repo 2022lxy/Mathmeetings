@@ -37,9 +37,28 @@ export type MemberRow = {
 export class Store {
   readonly db: DatabaseSync;
 
-  constructor(path: string, private readonly key: Buffer) {
+  constructor(path: string, private readonly key: Buffer, mode?: 'mock' | 'volcengine') {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
-    this.db = new DatabaseSync(path);
+    this.db = new DatabaseSync(path, {timeout:5000});
+    if (mode) {
+      try {
+        this.transaction(() => {
+          const legacy = this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='rtc_apps'");
+          if (legacy && mode === 'mock' && this.get("SELECT id FROM rtc_apps WHERE mode='volcengine' LIMIT 1"))
+            throw new Error('此数据库已有真实 RTC 应用。请为 Mock 选择独立数据库。');
+          if (legacy && mode === 'volcengine' && this.get("SELECT id FROM rtc_apps WHERE mode='mock' LIMIT 1") &&
+              !this.get("SELECT id FROM rtc_apps WHERE mode='volcengine' LIMIT 1"))
+            throw new Error('此数据库保存的是 Mock 应用。请为真实会议选择独立数据库。');
+          this.db.exec('CREATE TABLE IF NOT EXISTS database_mode (id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL)');
+          this.run('INSERT OR IGNORE INTO database_mode VALUES (1,?)', mode);
+          if (this.get<{mode:string}>('SELECT mode FROM database_mode WHERE id=1')?.mode !== mode)
+            throw new Error('数据库与当前 RTC 模式不符。请核对数据库路径。');
+        });
+      } catch (error) {
+        this.db.close();
+        throw error;
+      }
+    }
     this.db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA journal_mode = WAL;
@@ -90,6 +109,7 @@ export class Store {
         nickname TEXT NOT NULL, text TEXT NOT NULL, sent_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS messages_meeting ON messages(meeting_id, id DESC);
+      CREATE TABLE IF NOT EXISTS launcher_pending (room_id TEXT PRIMARY KEY REFERENCES meetings(id), deadline INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS audit (
         id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, at INTEGER NOT NULL
       );

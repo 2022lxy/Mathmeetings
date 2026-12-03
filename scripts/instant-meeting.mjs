@@ -46,7 +46,7 @@ export async function firstSetup(open, signal) {
         !numberIn(seats, 2, 100) || !numberIn(minutes, 1, 360) || !numberIn(budget, seats * (minutes + 1), 8000) || form.get('approved') !== 'on') {
       return res.writeHead(400).end('请点浏览器的返回按钮，检查应用信息和额度。预算至少应覆盖人数乘以（时长加一分钟），最高 8000 人分钟。');
     }
-    res.end('已收到设置。请保留启动窗口，成功后会议室会自动打开。现在可以关闭此页。');
+    res.end('已收到设置。请保留启动窗口，请回到本机启动页，核对预算后点击创建会议。');
     complete.resolve({ providerAppId, appKey, seats, minutes, budget });
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
@@ -75,52 +75,69 @@ export function enableRtc() {
   renameSync(temp, '.env');
 }
 
-export async function startInstant(local, origin, config, profile, setup) {
-  let staff;
-  async function api(path, data, cookie = staff) {
+const sessions = new WeakMap();
+
+export function launcherApi(local, origin, config) {
+  let staff = sessions.get(config);
+  async function request(path, data, cookie = staff) {
     const response = await fetch(local + '/api/' + path, { method: data ? 'POST' : 'GET',
       redirect: 'error', signal: AbortSignal.timeout(15000),
       headers: { origin, 'content-type': 'application/json', ...(cookie && { cookie }) },
       body: data ? JSON.stringify(data) : undefined });
     const body = await response.json();
-    if (!response.ok) throw new Error(body.error || '一键会议请求失败。');
+    if (!response.ok) throw Object.assign(new Error(body.error || '一键会议请求失败。'), {status:response.status});
     return { ...body, cookie: response.headers.getSetCookie()[0]?.split(';')[0] };
   }
-  staff = (await api('auth/login', { username: config.ADMIN_USERNAME, password: config.ADMIN_PASSWORD })).cookie;
-  try {
-    if (setup) {
-      const { apps } = await api('admin/apps');
-      const existing = apps.find(a => a.providerAppId === setup.providerAppId);
-      if (existing && (!existing.enabled || existing.allowOverage || existing.billing.budgetMinutes > setup.budget)) {
-        throw new Error('现有 RTC 应用的授权或预算与本次确认不符。请在管理后台启用应用、关闭超额并核对安全预算。');
-      }
-      const app = existing ?? (await api('admin/apps', { name: '科研讨论班', owner: config.ADMIN_USERNAME,
-        providerAppId: setup.providerAppId, appKey: setup.appKey, freeMinutes: setup.budget,
-        budgetMinutes: setup.budget, warningMinutes: Math.floor(setup.budget * 0.8), allowOverage: false })).app;
-      profile = { appId: app.id, seats: setup.seats, minutes: setup.minutes, budget: setup.budget };
-      mkdirSync('data', { recursive: true });
-      writeFileSync(settingsPath, JSON.stringify(profile), { mode: 0o600, flag: 'wx' });
+  return async (path, data, cookie) => {
+    if (staff) {
+      try { return await request(path, data, cookie); }
+      catch (error) { if (error.status !== 401 || cookie !== undefined) throw error; }
     }
+    staff = (await request('auth/login', {username:config.ADMIN_USERNAME, password:config.ADMIN_PASSWORD}, '')).cookie;
+    sessions.set(config, staff);
+    return request(path, data, cookie);
+  };
+}
+
+export async function startInstant(local, origin, config, profile, setup, inspect = false) {
+  const api = launcherApi(local, origin, config);
+  if (setup) {
     const { apps } = await api('admin/apps');
-    const app = apps.find(a => a.id === profile.appId);
-    if (!app?.enabled || app.providerAppId === 'mock' || app.allowOverage || app.billing.budgetMinutes > profile.budget) {
-      throw new Error('RTC 应用或安全预算已变更，请在管理后台核对。');
+    const existing = apps.find(a => a.providerAppId === setup.providerAppId);
+    if (existing && (!existing.enabled || existing.allowOverage || existing.billing.budgetMinutes > setup.budget)) {
+      throw new Error('现有 RTC 应用的授权或预算与本次确认不符。请在管理后台启用应用、关闭超额并核对安全预算。');
     }
-    const { meeting } = await api('meetings', { name: '科研讨论班', appId: app.id,
-      maxParticipants: profile.seats, durationMinutes: profile.minutes, waitingRoom: true });
-    const path = 'meetings/' + meeting.id;
-    await api(path + '/start', {});
-    try {
-      const guest = await api(path + '/join', { nickname: '主持人' }, '');
-      const memberId = guest.snapshot.self.id;
-      await api(path + '/manage', { action: 'admit', memberId });
-      await api(path + '/manage', { action: 'transfer', memberId });
-      return { room: meeting.id, guestToken: guest.cookie.slice('mathmeeting_guest='.length) };
-    } catch (error) {
-      await api(path + '/end', {});
-      throw error;
-    }
-  } finally {
-    await api('auth/logout', {}).catch(() => {});
+    const app = existing ?? (await api('admin/apps', { name: '科研讨论班', owner: config.ADMIN_USERNAME,
+      providerAppId: setup.providerAppId, appKey: setup.appKey, freeMinutes: setup.budget,
+      budgetMinutes: setup.budget, warningMinutes: Math.floor(setup.budget * 0.8), allowOverage: false })).app;
+    profile = { appId: app.id, seats: setup.seats, minutes: setup.minutes, budget: setup.budget };
+    mkdirSync('data', { recursive: true });
+    writeFileSync(settingsPath, JSON.stringify(profile), { mode: 0o600, flag: 'wx' });
+  }
+  const { apps } = await api('admin/apps');
+  const app = apps.find(a => a.id === profile.appId);
+  if (inspect) {
+    if (!app) throw new Error('当前启动设置对应的应用不存在。');
+    const b = app.billing;
+    return { profile, budget: [app.name, 'AppID ' + app.providerAppId, '真实 RTC', b.month + '（北京时间）',
+      '配置免费额度 ' + b.freeMinutes, '月度安全预算 ' + b.budgetMinutes, '本地估计 ' + b.estimatedMinutes,
+      '未到期授权 ' + b.outstandingGrantMinutes, '会议预留 ' + b.reservedMinutes,
+      '本地可用 ' + b.availableMinutes + ' 人分钟', '计划 ' + profile.seats + ' 人 × ' + profile.minutes + ' 分钟'].join(' · ') };
+  }
+  if (!app?.enabled || app.providerAppId === 'mock' || app.allowOverage) {
+    throw new Error('RTC 应用或安全预算已变更，请在管理后台核对。');
+  }
+  const { meeting } = await api('meetings', { name: '科研讨论班', appId: app.id,
+    maxParticipants: profile.seats, durationMinutes: profile.minutes, waitingRoom: true, startImmediately: true, waitForHost: true });
+  const path = 'meetings/' + meeting.id;
+  try {
+    const guest = await api(path + '/join', { nickname: '主持人' }, '');
+    const memberId = guest.snapshot.self.id;
+    await api(path + '/manage', { action: 'admit', memberId });
+    await api(path + '/manage', { action: 'transfer', memberId });
+    return { room: meeting.id, guestToken: guest.cookie.slice('mathmeeting_guest='.length) };
+  } catch (error) {
+    await api(path + '/end', {});
+    throw error;
   }
 }

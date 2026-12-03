@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { httpsOrigin, temporaryTunnel } from './public-tunnel.mjs';
 import { openHostStartPage } from './host-start-page.mjs';
-import { enableRtc, firstSetup, savedMeeting, startInstant } from './instant-meeting.mjs';
+import { enableRtc, firstSetup, launcherApi, savedMeeting, startInstant } from './instant-meeting.mjs';
 import { cloudflareTunnel } from './cloudflare-tunnel.mjs';
 import { openLauncherControl, requestLauncherAction } from './launcher-control.mjs';
 
@@ -94,6 +94,23 @@ async function healthy(origin, timeout, running, launchId) {
     await delay(250);
   }
   return false;
+}
+
+async function checkSocket(origin, launchId) {
+  const {default: WebSocket} = await import('ws');
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(origin.replace(/^https:/, 'wss:') + '/api/health/socket', {origin, handshakeTimeout:5000});
+    const timer = setTimeout(() => socket.terminate(), 6000);
+    socket.once('message', data => {
+      if (data.toString() === launchId) resolve();
+      socket.close();
+    });
+    socket.on('error', () => {});
+    socket.once('close', () => {
+      clearTimeout(timer);
+      reject(new Error('公网 WebSocket 验证失败，请核对代理是否支持连接升级。'));
+    });
+  });
 }
 
 function openBrowser(url) {
@@ -214,7 +231,7 @@ async function runLauncher(signal, page) {
     if (stopping) return;
     await npm(['run', 'build'], '网页构建失败。请检查上方的构建错误。');
     if (stopping) return;
-    if (online && !fixed) {
+    if (online && !instant && !fixed) {
       console.log('正在申请临时 HTTPS 地址。');
       for (const openTunnel of [temporaryTunnel, cloudflareTunnel]) {
         try {
@@ -239,6 +256,15 @@ async function runLauncher(signal, page) {
     if (stopping) return;
     await new Promise((resolve) => reservedPort.close(resolve));
 
+    const dbFile = real ? config.DATABASE_PATH || 'data/mathmeeting.sqlite' : databasePath;
+    if (real && existsSync(dbFile)) {
+      const {DatabaseSync, backup} = await import('node:sqlite');
+      mkdirSync('backups', {recursive:true, mode:0o700});
+      const path = 'backups/before-start-' + launchId + '.sqlite';
+      const db = new DatabaseSync(dbFile, {readOnly:true});
+      try { await backup(db, path); } finally { db.close(); }
+      console.log('数据库备份：' + path);
+    }
     server = supervise(process.execPath, ['--import', 'tsx', 'apps/server/src/index.ts'], {
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
       env: {
@@ -246,7 +272,7 @@ async function runLauncher(signal, page) {
         ...config,
         HOST: host,
         PORT: String(port),
-        APP_ORIGIN: origin,
+        APP_ORIGIN: instant ? url : origin,
         DATABASE_PATH: real ? config.DATABASE_PATH || 'data/mathmeeting.sqlite' : databasePath,
         WEB_DIST: 'apps/web/dist',
         RTC_MODE: real ? 'volcengine' : 'mock',
@@ -269,28 +295,136 @@ async function runLauncher(signal, page) {
         throw new Error('暂时无法打开 Tailscale 会议地址。请检查上方提示，并确认 MagicDNS 和 HTTPS 已启用。');
       }
     }
-    if (online && !await healthy(origin, 35_000, running, launchId)) {
+    if (online && !instant && !await healthy(origin, 35_000, running, launchId)) {
       if (stopping) return;
       throw new Error('HTTPS 会议地址检查失败，请检查网络或反向代理。');
     }
     if (instant) {
-      const entry = await startInstant(url, origin, config, profile, setup);
-      const invitation = origin + '/?meeting=' + entry.room;
-      server.child.on('message', message => {
-        if (message?.kind === 'host-ticket') page.ready(origin + '/#host-entry=' + message.ticket);
-        if (message === 'host-entered') {
-          page.entered();
-          console.log('主持人已进入，可以邀请同学。学生邀请链接：' + invitation);
+      let entry, ticket, joined = false;
+      const state = { status:'正在验证公网线路。', admin:url + '/?page=admin', public:'', settled:false };
+      page.manage(state);
+      const setRoute = address => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => finish(new Error('后端未确认访问地址。')), 5000);
+        function finish(error) {
+          clearTimeout(timer);
+          server.child.off('message', ack);
+          error ? reject(error) : resolve();
         }
-        if (message === 'host-timeout') {
-          stopping = true;
-          process.exitCode = 1;
-          console.log('本次会议已结束，请重新双击开始会议。');
-        }
+        function ack(msg) { if (msg?.kind === 'route-ready' && msg.origin === address) finish(); }
+        server.child.on('message', ack);
+        server.child.send({kind:'route', origin:address}, err => { if (err) finish(err); });
       });
-      console.log('会议已创建，等待主持人进入。请在本机启动页点“进入本次会议”。');
-      await new Promise((resolve, reject) => server.child.send({ ...entry, kind: 'host-entry' },
-        error => error ? reject(error) : resolve()));
+      async function inspect() {
+        const result = await startInstant(url, origin, config, profile, setup, true);
+        profile = result.profile;
+        setup = undefined;
+        state.budget = result.budget;
+        state.plan = profile;
+      }
+      async function cancelWaiting() {
+        if (!entry || joined) return;
+        const room = entry.room;
+        await launcherApi(url, origin, config)('meetings/' + room + '/end', {});
+        server.child.send({kind:'forget-entry',room});
+        entry = ticket = undefined;
+        page.ready(undefined);
+        state.status = '本次会议已结束，请重新双击开始会议。';
+        console.log(state.status);
+      }
+      async function connect() {
+        state.settled = false;
+        const errors = [];
+        for (const open of fixed ? [null] : [temporaryTunnel, cloudflareTunnel]) {
+          const label = !open ? '固定 HTTPS' : open === temporaryTunnel ? 'SSH' : 'Cloudflare';
+          try {
+            if (open) {
+              tunnel = await open(port, supervise, signal);
+              relay = tunnel.relay;
+            }
+            const address = fixed || await tunnel.origin();
+            if (!await healthy(address, 45000, () => !stopping && server.running && (!relay || relay.running), launchId))
+              throw new Error(tunnel?.healthFailure || '公网健康检查未到达本次后端。');
+            const me = await fetch(address + '/api/auth/me', {redirect:'error', signal:AbortSignal.timeout(5000)});
+            if (!me.ok || (await me.json()).origin !== url) throw new Error('公网业务接口验证失败。');
+            await setRoute(address);
+            try { await checkSocket(address, launchId); }
+            catch (error) { await setRoute(url); throw error; }
+            origin = state.public = address;
+            state.admin = address + '/?page=admin';
+            state.status = label + ' 已验证。请核对预算后创建会议。';
+            state.error = '';
+            if (entry && ticket) page.ready(origin + '/#host-entry=' + ticket);
+            console.log(state.status + ' 系统公网入口：' + address);
+            relay?.completion.then(async () => {
+              if (stopping || state.public !== address) return;
+              state.public = '';
+              page.ready(undefined);
+              state.admin = url + '/?page=admin';
+              state.status = label + ' 已断开，请重新连接。';
+              try { await setRoute(url); origin = url; await cancelWaiting(); } catch (error) { state.error = error.message; }
+            });
+            break;
+          } catch (error) {
+            errors.push(label + '：' + error.message);
+            console.log(errors.at(-1));
+            relay?.stop();
+            await Promise.all([relay?.completion, tunnel?.cleaned]);
+            relay = tunnel = undefined;
+            if (stopping) return;
+          }
+        }
+        if (!state.public) state.status = errors.join('；') + '。本机管理页面仍可访问。';
+        state.settled = true;
+      }
+      server.child.on('message', message => {
+        if (message?.kind === 'host-ticket') {
+          state.pendingEntry = false;
+          ticket = message.ticket;
+          if (state.public) page.ready(origin + '/#host-entry=' + ticket);
+        }
+        if (message === 'host-entered') {
+          joined = true;
+          page.entered();
+          console.log('主持人已进入，可以邀请同学。学生邀请链接：' + origin + '/?meeting=' + entry.room);
+        }
+        if (message === 'host-timeout') void cancelWaiting().catch(error => { state.error = error.message; });
+      });
+      let connecting = true;
+      state.action = async (action, form) => {
+        if (connecting) return;
+        state.error = '';
+        if (action === '/retry' && !state.public) {
+          connecting = true;
+          try { await connect(); } finally { connecting = false; }
+        }
+        await inspect();
+        if (action === '/create' && state.public && !entry) {
+          const seats = Number(form.get('seats') ?? profile.seats);
+          const minutes = Number(form.get('minutes') ?? profile.minutes);
+          if (!Number.isInteger(seats) || seats < 2 || seats > 100 || !Number.isInteger(minutes) || minutes < 1 || minutes > 360)
+            throw new Error('请核对人数和时长。');
+          if (!await healthy(origin, 6000, running, launchId)) {
+            relay?.stop();
+            if (!relay) {
+              state.public = '';
+              state.admin = url + '/?page=admin';
+              await setRoute(url);
+              origin = url;
+            }
+            throw new Error('公网复查失败。请重新连接后再创建会议。');
+          }
+          entry = await startInstant(url, origin, config, {...profile, seats, minutes});
+          state.pendingEntry = true;
+          state.status = '会议已创建，等待主持人进入。';
+          console.log(state.status);
+          server.child.send({...entry, kind:'host-entry'});
+        }
+      };
+      origin = url;
+      try { await inspect(); } catch (error) { state.budget = error.message; }
+      try { await connect(); } finally { connecting = false; }
+      await server.completion;
+      return;
     } else {
       const loginUrl = origin + '/?page=host';
       console.log(`会议服务已启动，浏览器地址为 ${loginUrl}`);

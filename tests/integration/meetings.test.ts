@@ -177,7 +177,9 @@ it('restores a returning host and transfers moderation to an invited guest', asy
 
 it('blocks an unapproved real media trial and keeps AppKey out of DTOs', async () => {
   await app.close();
-  app = await buildApp({ ...config, mode: 'volcengine' } as typeof config);
+  await expect(buildApp({...config, mode:'volcengine'})).rejects.toThrow(/Mock/);
+  app = await buildApp({ ...config, databasePath:join(directory, 'real-fixture.sqlite'), mode:'volcengine' });
+  host = cookieFrom(await post('/api/auth/login', credentials));
   const syntheticKey = 'unit-test-only-synthetic-rtc-key';
   const application = await post('/api/admin/apps', {
     name: '合成凭证测试', owner: '测试', providerAppId: '123456789012345678901234',
@@ -231,4 +233,53 @@ it('opens a launched room as its designated host without granting an account log
   expect((await get(path + '/session', browserCookie)).json().snapshot.self.role).toBe('host');
   expect((await get('/api/admin/apps', browserCookie)).statusCode).toBe(401);
   expect((await post('/api/launcher/enter', { ticket })).statusCode).toBe(403);
+});
+
+it('backs up and closes only ended reservations without outstanding grants', async () => {
+  const {DatabaseSync} = await import('node:sqlite');
+  const {readdirSync} = await import('node:fs');
+  const path = await createRoom();
+  await post(path + '/start', {}, host);
+  await post(path + '/end', {}, host);
+  const id = path.split('/').at(-1)!;
+  const db = new DatabaseSync(config.databasePath);
+  try {
+    db.prepare('UPDATE billing_reservations SET closedAt=NULL WHERE meetingId=?').run(id);
+    const {appId} = db.prepare('SELECT appId FROM billing_reservations WHERE meetingId=?').get(id)!;
+    const endpoint = '/api/admin/apps/' + appId + '/repair';
+    expect((await post(endpoint, {}, host)).statusCode).toBe(400);
+    const now = Date.now();
+    db.prepare('INSERT INTO billing_exposures VALUES (?,?,?,?)').run(id, 'fixture', now, now+60000);
+    expect((await post(endpoint, {confirm:true}, host)).json().count).toBe(0);
+    db.prepare('UPDATE billing_exposures SET startsAt=?,endsAt=? WHERE meetingId=?').run(now-60000, now, id);
+    expect((await post(endpoint, {confirm:true}, host)).json().count).toBe(1);
+    expect(readdirSync(join(directory,'backups'))).toHaveLength(1);
+    expect((await post(endpoint, {confirm:true}, host)).json().count).toBe(0);
+    expect(db.prepare('SELECT count(*) AS n FROM billing_exposures WHERE meetingId=?').get(id)?.n).toBe(1);
+  } finally { db.close(); }
+});
+
+it('rolls back immediate creation on budget denial without closing the management API', async () => {
+  const before = (await get('/api/meetings', host)).json().meetings;
+  const response = await post('/api/meetings', {name:'预算不足样例', startImmediately:true,
+    durationMinutes:180, maxParticipants:100}, host);
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error).toContain('本地月度预算不足');
+  expect((await get('/api/meetings', host)).json().meetings).toEqual(before);
+  expect((await get('/api/admin/apps', host)).json().apps[0].billing.reservedMinutes).toBe(0);
+});
+
+it('recovers an abandoned launcher room after the persisted host-entry deadline', async () => {
+  const response = await post('/api/meetings', {name:'超时样例', durationMinutes:3,
+    maxParticipants:2, startImmediately:true, waitForHost:true}, host);
+  expect(response.statusCode).toBe(201);
+  const id = response.json().meeting.id;
+  await app.close();
+  const {DatabaseSync} = await import('node:sqlite');
+  const db = new DatabaseSync(config.databasePath);
+  db.prepare('UPDATE launcher_pending SET deadline=? WHERE room_id=?').run(Date.now()-1,id);
+  db.close();
+  app = await buildApp(config);
+  expect((await get('/api/meetings/'+id)).json().meeting.state).toBe('ended');
+  expect((await get('/api/admin/apps',host)).json().apps[0].billing.reservedMinutes).toBe(0);
 });

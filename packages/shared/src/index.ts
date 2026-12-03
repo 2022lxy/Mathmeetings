@@ -64,6 +64,7 @@ export type BillingSummary = {
   estimatedMinutes: number;
   reservedMinutes: number;
   outstandingGrantMinutes: number;
+  repairableMinutes?: number;
   committedMinutes: number;
   freeMinutes: number;
   warningMinutes: number;
@@ -85,6 +86,9 @@ export type RtcApp = {
   isDefault: boolean;
   updatedAt: number;
   allowOverage: boolean;
+  mode?: 'mock' | 'volcengine';
+  lastSync?: number | null;
+  repairableCount?: number;
   managementConfigured: boolean;
   hostIds?: string[];
   billing: BillingSummary;

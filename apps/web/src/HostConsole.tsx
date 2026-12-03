@@ -151,7 +151,7 @@ export function HostConsole({ onEnter }: { onEnter: (id: string, snapshot: Snaps
                     })
                   }}>结束会议</button>
                 </>}
-                {meeting.state !== 'ended' && <button className="button small secondary" disabled={busy} onClick={() => void copy(meeting.id)}>{isHttps ? '复制 HTTPS 邀请链接' : '复制邀请链接'}</button>}
+                {meeting.state === 'live' && <button className="button small secondary" disabled={busy} onClick={() => void copy(meeting.id)}>{isHttps ? '复制 HTTPS 邀请链接' : '复制邀请链接'}</button>}
               </div>
             </li>)}
           </ul>

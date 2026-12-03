@@ -66,6 +66,10 @@ export class MeetingService {
         max_participants, pass_hash, waiting_room, allow_share_requests) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       id, name, account.id, app.id, app.current_version_id, startsAt, duration, capacity, password, Number(waiting), Number(share));
       this.store.audit(account.username, 'meeting.create', id);
+      if (input.startImmediately === true) {
+        if (input.waitForHost === true) this.store.run('INSERT INTO launcher_pending VALUES (?,?)', id, now + 120_000);
+        return this.startInTransaction(id, {account});
+      }
       return this.publicMeeting(id);
     });
   }
@@ -116,26 +120,28 @@ export class MeetingService {
   }
 
   start(id: string, identity: Identity) {
-    return this.store.transaction(() => {
-      const meeting = this.row(id);
-      this.requireManage(meeting, identity);
-      if (meeting.state === 'live') return meetingDTO(meeting);
-      if (meeting.state === 'ended') throw new ApiError(409, 'MEETING_ENDED', '会议已结束。');
-      const now = nowMs();
-      if (meeting.starts_at > now + 15 * 60000) throw new ApiError(409, 'TOO_EARLY', '预约会议可提前 15 分钟开始。');
-      const app = this.admin.app(meeting.app_id);
-      if (!app?.enabled || app.mode !== this.config.mode) throw new ApiError(409, 'NO_RTC_APP', '会议绑定的 RTC 应用已停用或不匹配当前模式。');
-      if (identity.account) this.admin.permittedApp(identity.account, app.id);
-      this.authorizeRealMedia();
-      if (meeting.duration_minutes > this.admin.settings().maxDurationMinutes) {
-        throw new ApiError(409, 'DURATION_LIMIT', '该预约已超出当前最长会议时长。');
-      }
-      const endsAt = now + meeting.duration_minutes * 60000;
-      this.billing.reserve({ meetingId: id, appId: app.id, startsAt: now, endsAt, maxParticipants: meeting.max_participants }, now);
-      this.store.run("UPDATE meetings SET state = 'live', started_at = ?, ends_at = ? WHERE id = ?", now, endsAt, id);
-      this.store.audit(this.actor(identity), 'meeting.start', id, now);
-      return this.publicMeeting(id);
-    });
+    return this.store.transaction(() => this.startInTransaction(id, identity));
+  }
+
+  private startInTransaction(id: string, identity: Identity) {
+    const meeting = this.row(id);
+    this.requireManage(meeting, identity);
+    if (meeting.state === 'live') return meetingDTO(meeting);
+    if (meeting.state === 'ended') throw new ApiError(409, 'MEETING_ENDED', '会议已结束。');
+    const now = nowMs();
+    if (meeting.starts_at > now + 15 * 60000) throw new ApiError(409, 'TOO_EARLY', '预约会议可提前 15 分钟开始。');
+    const app = this.admin.app(meeting.app_id);
+    if (!app?.enabled || app.mode !== this.config.mode) throw new ApiError(409, 'NO_RTC_APP', '会议绑定的 RTC 应用已停用或不匹配当前模式。');
+    if (identity.account) this.admin.permittedApp(identity.account, app.id);
+    this.authorizeRealMedia();
+    if (meeting.duration_minutes > this.admin.settings().maxDurationMinutes) {
+      throw new ApiError(409, 'DURATION_LIMIT', '该预约已超出当前最长会议时长。');
+    }
+    const endsAt = now + meeting.duration_minutes * 60000;
+    this.billing.reserve({ meetingId: id, appId: app.id, startsAt: now, endsAt, maxParticipants: meeting.max_participants }, now);
+    this.store.run("UPDATE meetings SET state = 'live', started_at = ?, ends_at = ? WHERE id = ?", now, endsAt, id);
+    this.store.audit(this.actor(identity), 'meeting.start', id, now);
+    return this.publicMeeting(id);
   }
 
   private endRow(meeting: MeetingRow, at: number, actor: string) {
@@ -147,6 +153,7 @@ export class MeetingService {
         this.store.audit(actor, 'rtc_stop_not_configured', meeting.id, at);
       }
     }
+    this.store.run('DELETE FROM launcher_pending WHERE room_id=?', meeting.id);
     this.store.audit(actor, 'meeting.end', meeting.id, at);
   }
 
@@ -413,7 +420,8 @@ export class MeetingService {
       const changed = new Set<string>();
       const reasons = new Map<string, 'budget' | 'disabled' | 'rtc_gate' | undefined>();
       for (const meeting of this.store.all<MeetingRow>("SELECT * FROM meetings WHERE state = 'live'")) {
-        const deadline = meeting.ends_at ?? now;
+        const pending = this.store.get<{deadline:number}>('SELECT deadline FROM launcher_pending WHERE room_id=?', meeting.id);
+        const deadline = Math.min(meeting.ends_at ?? now, pending?.deadline ?? Infinity);
         if (deadline <= now) {
           this.endRow(meeting, deadline, 'system');
           changed.add(meeting.id);

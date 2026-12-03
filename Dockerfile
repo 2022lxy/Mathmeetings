@@ -18,7 +18,6 @@ FROM node:22.23.5-bookworm-slim
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
-    DATABASE_PATH=/app/data/mathmeeting.sqlite \
     WEB_DIST=/app/apps/web/dist
 WORKDIR /app
 RUN install -d -o node -g node -m 0700 /app/data

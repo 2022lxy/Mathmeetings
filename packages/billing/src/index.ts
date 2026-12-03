@@ -124,7 +124,7 @@ export class BillingGuard {
     for (const month of billingMonths(reservation)) {
       const committed = this.totals(appId, month, now).committedMinutes;
       if (committed + provisionedMinutes(reservation, month) > limit(policy)) {
-        throw new BillingError(`${month.label} 月度预算不足：本场需预留 ${provisionedMinutes(reservation, month)} 人分钟，剩余 ${Math.max(0, limit(policy) - committed)} 人分钟。请核对月度用量与预算`);
+        throw new BillingError(`${month.label} 本地月度预算不足：本场需预留 ${provisionedMinutes(reservation, month)} 人分钟，剩余 ${Math.max(0, limit(policy) - committed)} 人分钟。请在管理后台核对 SQLite 用量、未到期授权和会议预留。官方剩余额度未核实`);
       }
     }
     this.db.prepare(`
@@ -177,10 +177,10 @@ export class BillingGuard {
       .run(now, meetingId);
   }
 
-  summary(appId: string, now: number) {
+  summary(appId: string, now: number, repairable = new Set<string>()) {
     const month = billingMonth(now);
     const policy = this.getPolicy(appId);
-    const totals = this.totals(appId, month, now);
+    const totals = this.totals(appId, month, now, undefined, repairable);
     return {
       month: month.label,
       ...totals,
@@ -205,7 +205,7 @@ export class BillingGuard {
     return { window, overlap };
   }
 
-  private totals(appId: string, month: Month, now: number, proposed?: Exposure) {
+  private totals(appId: string, month: Month, now: number, proposed?: Exposure, repairable?: Set<string>) {
     const reservations = this.db.prepare(`
       SELECT * FROM billing_reservations WHERE appId = ? AND startsAt < ? AND endsAt > ?
     `).all(appId, month.endsAt, month.startsAt) as unknown as Array<Reservation & { closedAt: number | null }>;
@@ -234,12 +234,15 @@ export class BillingGuard {
     let estimatedMinutes = 0;
     let outstandingGrantMinutes = 0;
     let reservedMinutes = 0;
+    let repairableMinutes = 0;
     for (const reservation of reservations) {
       const totals = byMeeting.get(reservation.meetingId) ?? { estimated: 0, throughExpiry: 0 };
       estimatedMinutes += totals.estimated;
       outstandingGrantMinutes += totals.throughExpiry - totals.estimated;
       if (reservation.closedAt === null && reservation.endsAt > now) {
-        reservedMinutes += Math.max(0, provisionedMinutes(reservation, month) - totals.throughExpiry);
+        const remaining = Math.max(0, provisionedMinutes(reservation, month) - totals.throughExpiry);
+        reservedMinutes += remaining;
+        if (repairable?.has(reservation.meetingId)) repairableMinutes += remaining;
       }
     }
     const providerExcess = reported ? Math.max(0, reported.minutes - estimateThroughReport) : 0;
@@ -247,6 +250,7 @@ export class BillingGuard {
       estimatedMinutes,
       reservedMinutes,
       outstandingGrantMinutes,
+      repairableMinutes,
       committedMinutes: estimatedMinutes + outstandingGrantMinutes + reservedMinutes + providerExcess,
       providerConfirmedMinutes: reported?.minutes ?? null,
       providerThrough: reported?.through ?? null,

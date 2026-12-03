@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 
-const databasePath = resolve(process.env.DATABASE_PATH || 'data/mathmeeting.sqlite');
+const databasePath = resolve(process.env.DATABASE_PATH || (process.env.RTC_MODE === 'mock' ? 'data/mock.sqlite' : 'data/mathmeeting.sqlite'));
 
 async function writeBackup() {
   const temporary = await mkdtemp(join(tmpdir(), 'mathmeeting-backup-'));

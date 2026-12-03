@@ -17,7 +17,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     origin: origin.origin, secure: origin.protocol === 'https:', key, mode,
     host: env.HOST || '127.0.0.1', port, trustProxy: env.TRUST_PROXY === '1' ? 1 : false,
     allowUnverifiedHardStop: env.RTC_ALLOW_UNVERIFIED_HARD_STOP === 'true',
-    databasePath: env.DATABASE_PATH || './data/mathmeeting.sqlite',
+    databasePath: mode === 'mock' && (!env.DATABASE_PATH || resolve(env.DATABASE_PATH) === resolve('./data/mathmeeting.sqlite'))
+      ? './data/mock.sqlite' : env.DATABASE_PATH || './data/mathmeeting.sqlite',
     webDist: resolve(env.WEB_DIST || 'apps/web/dist'),
     launchId: env.MATHMEETING_LAUNCH_ID,
     adminUsername: env.ADMIN_USERNAME?.trim() || 'admin',

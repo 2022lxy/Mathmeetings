@@ -138,7 +138,7 @@ export function AdminConsole() {
     <div className="console-grid admin-apps">
       <section className="panel console-panel">
         <h2>RTC 应用与预算</h2>
-        <p className="muted">本地用量与可用预算均为估计值。供应商确认用量和最终账单独立显示。</p>
+        <p className="muted">统计月份按北京时间计算，单位为人分钟。官方剩余额度未核实。火山引擎公布的 RTC 通话免费包标准为每个 AppID 每月 10,000 分钟。请在费用中心核对本应用权益。</p>
         <ul className="meeting-list">
           {!apps.length && <li className="muted">暂无 RTC 应用。</li>}
           {apps.map((app) => <li key={app.id}>
@@ -148,12 +148,25 @@ export function AdminConsole() {
             </div>
             <dl className="diagnostics">
               <div><dt>{app.billing.month} 本地估计</dt><dd>{displayNumber(app.billing.estimatedMinutes, 1)}</dd></div>
+              <div><dt>配置免费额度</dt><dd>{app.billing.freeMinutes}</dd></div>
+              <div><dt>月度安全预算</dt><dd>{app.billing.budgetMinutes}</dd></div>
+              <div><dt>已签发且尚未到期的授权余量</dt><dd>{app.billing.outstandingGrantMinutes}</dd></div>
               <div><dt>会议预留</dt><dd>{displayNumber(app.billing.reservedMinutes, 1)}</dd></div>
-              <div><dt>可用预算</dt><dd>{displayNumber(app.billing.availableMinutes, 1)}</dd></div>
+              <div><dt>本地可用预算</dt><dd>{displayNumber(app.billing.availableMinutes, 1)}</dd></div>
               <div><dt>供应商确认</dt><dd>{displayNumber(app.billing.providerConfirmedMinutes, 1)}</dd></div>
               <div><dt>最终结算</dt><dd>{displayNumber(app.billing.settledMinutes, 1)}</dd></div>
             </dl>
             {app.billing.providerThrough != null && <p>供应商数据覆盖至 {displayDate(app.billing.providerThrough)}（不含该时刻）。</p>}
+            {app.managementConfigured && <button disabled={busy} onClick={() => void perform(async () => {
+              await api('/api/admin/apps/' + encodeURIComponent(app.id) + '/test-usage', {})
+            }, '火山引擎已接受该 AppID 的 IAM 用量查询。媒体入会需另外实测。')}>测试官方用量查询权限</button>}
+            <p>运行模式 {app.mode} · 最近一次官方用量同步 {app.lastSync ? displayDate(app.lastSync) : '暂无成功记录'}</p>
+            <p>已结束、授权均已到期且尚未关闭预留的会议：{app.repairableCount ?? 0} 场，本月可释放 {app.billing.repairableMinutes ?? 0} 人分钟。</p>
+            {Boolean(app.repairableCount) && <button disabled={busy} onClick={() => {
+              if (window.confirm('备份数据库并关闭这些无效预留？已签发的用量记录会保留。')) void perform(async () => {
+                await api('/api/admin/apps/' + encodeURIComponent(app.id) + '/repair', {confirm:true})
+              }, '已重新核对预留。')
+            }}>备份并修复无效预留</button>}
             <p>{app.managementConfigured ? '已配置供应商管理凭证' : '未配置供应商管理凭证'} · 更新于 {displayDate(app.updatedAt)}</p>
             {app.billing.warning && <p className="danger-text">已达到用量预警阈值。</p>}
             <button className="button small secondary" onClick={() => setSelection(app.id)}>编辑应用</button>

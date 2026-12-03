@@ -76,9 +76,11 @@ export function signManagementRequest(
 }
 
 export class RtcManagementError extends Error {
-  constructor(readonly kind: 'transport' | 'upstream' | 'invalid_response', readonly requestId: string | null = null) {
+  constructor(readonly kind: 'transport' | 'upstream' | 'invalid_response' | 'access_denied' | 'payment_required', readonly requestId: string | null = null) {
     super({
       transport: 'RTC 管理接口暂不可用。',
+      access_denied: '火山引擎拒绝了管理 API 鉴权，请核对 IAM 权限和凭证。',
+      payment_required: '火山引擎要求处理付款，请在费用中心核对欠费及服务状态。',
       upstream: 'RTC 管理接口未确认操作。',
       invalid_response: 'RTC 管理接口返回内容无效。',
     }[kind]);
@@ -127,6 +129,8 @@ export class VolcRtcManagement {
     const metadata = object(data?.ResponseMetadata);
     const reportedId = metadata?.RequestId;
     const requestId = typeof reportedId === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(reportedId) ? reportedId : null;
+    if (metadata && response.status === 402) throw new RtcManagementError('payment_required', requestId);
+    if (metadata && [401, 403].includes(response.status)) throw new RtcManagementError('access_denied', requestId);
     if (!response.ok || metadata?.Error) throw new RtcManagementError('upstream', requestId);
 
     const result = object(data?.Result);

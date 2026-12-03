@@ -1,3 +1,6 @@
+import { backup } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { Account, AuditEvent, Host, RtcApp } from '../../../packages/shared/src/index.ts';
 import type { BillingGuard } from '../../../packages/billing/src/index.ts';
 import type { ManagementCredentials } from '../../../packages/rtc-provider/management.ts';
@@ -53,12 +56,43 @@ export class AdminService {
     return row;
   }
 
+  private expiredReservations(appId: string, now: number) {
+    return this.store.all<{meetingId: string}>(`
+      SELECT r.meetingId FROM billing_reservations r JOIN meetings m ON m.id=r.meetingId
+      WHERE r.appId=? AND r.closedAt IS NULL AND m.state='ended'
+      AND NOT EXISTS (SELECT 1 FROM billing_exposures e WHERE e.meetingId=r.meetingId AND e.endsAt>?)
+    `, appId, now);
+  }
+
+  async repairReservations(actor: Account, appId: string, body: unknown) {
+    if (object(body).confirm !== true) throw new ApiError(400, 'CONFIRM_REQUIRED', '请确认修复已结束且所有授权均已到期的会议。');
+    if (!this.expiredReservations(appId, nowMs()).length) return { count: 0 };
+    const directory = join(dirname(this.config.databasePath), 'backups');
+    mkdirSync(directory, {recursive:true, mode:0o700});
+    const snapshot = join(directory, 'before-repair-' + randomId() + '.sqlite');
+    await backup(this.store.db, snapshot);
+    return this.store.transaction(() => {
+      const now = nowMs();
+      const rows = this.expiredReservations(appId, now);
+      for (const row of rows) {
+        this.billing.release(row.meetingId, now);
+        this.store.audit(actor.username, 'budget.release_invalid', row.meetingId, now);
+      }
+      return {count:rows.length};
+    });
+  }
+
   private dto(row: AppRow, admin: boolean): RtcApp {
+    const now = nowMs();
+    const repairable = new Set(admin ? this.expiredReservations(row.id, now).map(row => row.meetingId) : []);
     return {
       id: row.id, name: row.name, providerAppId: row.provider_app_id, owner: row.owner,
       enabled: Boolean(row.enabled), isDefault: Boolean(row.is_default), updatedAt: row.updated_at,
       allowOverage: Boolean(row.allow_overage), managementConfigured: Boolean(row.management_credentials),
-      billing: this.billing.summary(row.id, nowMs()),
+      mode: row.mode,
+      repairableCount: admin ? repairable.size : undefined,
+      lastSync: this.store.get<{at:number}>('SELECT at FROM rtc_usage_success WHERE provider_app_id=?', row.provider_app_id)?.at ?? null,
+      billing: this.billing.summary(row.id, now, repairable),
       ...(admin && { hostIds: this.store.all<{ host_id: string }>(
         'SELECT host_id FROM app_hosts WHERE app_id = ? ORDER BY host_id', row.id).map(({ host_id }) => host_id) }),
     };
@@ -89,6 +123,7 @@ export class AdminService {
     const prior = id ? this.app(id) : undefined;
     if (id && !prior) throw new ApiError(404, 'APP_NOT_FOUND', 'RTC 应用不存在。');
     const mode = prior?.mode ?? (input.providerAppId === 'mock' && this.config.mode === 'mock' ? 'mock' : 'volcengine');
+    if (mode !== this.config.mode) throw new ApiError(409, 'RTC_MODE_MISMATCH', '请在对应 RTC 模式的独立管理后台配置应用。');
     const name = word(input.name ?? prior?.name, 'RTC 应用名称', 1, 100);
     const owner = word(input.owner ?? prior?.owner, '应用授权人', 1, 100);
     const providerAppId = word(input.providerAppId ?? prior?.provider_app_id, 'AppID', 1, 64);

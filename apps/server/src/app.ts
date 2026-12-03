@@ -33,7 +33,7 @@ export async function buildApp(config: ServerConfig, options: {
     requestTimeout: 30_000,
     trustProxy: config.trustProxy ? (_ip: string, hop: number) => hop === 0 : false,
   });
-  const store = new Store(config.databasePath, config.key);
+  const store = new Store(config.databasePath, config.key, config.mode);
   const rtc = new RtcManagement(store);
   const billing = new BillingGuard(store.db, (appId) => {
     const policy = store.get<{ free_minutes: number; warning_minutes: number; budget_minutes: number; allow_overage: number }>(
@@ -54,10 +54,14 @@ export async function buildApp(config: ServerConfig, options: {
   await app.register(rateLimit, { max: 300, timeWindow: '1 minute' });
   await app.register(websocket, { options: { maxPayload: 1024 } });
 
-  const cookieOptions = { path: '/', secure: config.secure, httpOnly: true, sameSite: 'strict' as const };
+  const cookieOptions = { path: '/', get secure() { return config.secure; }, httpOnly: true, sameSite: 'strict' as const };
   app.addHook('onRequest', async (request, reply) => {
     if (request.url.startsWith('/api/')) {
       reply.header('Cache-Control', 'no-store');
+      if (process.env.MATHMEETING_INSTANT === '1' && !config.secure && request.method === 'POST' &&
+          /^\/api\/meetings(?:$|\/[^/?]+\/(?:start|join|token)(?:$|\?))/.test(request.url)) {
+        throw new ApiError(503, 'PUBLIC_OFFLINE', '公网线路尚未验证。请在本机启动页重新连接。');
+      }
       if ((writeMethods.has(request.method) || request.headers.upgrade?.toLowerCase() === 'websocket') &&
         request.headers.origin !== config.origin) {
         throw new ApiError(403, 'ORIGIN_INVALID', '登录或操作请求的来源与本次会议地址不符。请从本次启动窗口或最新的邀请链接进入。');
@@ -155,6 +159,13 @@ export async function buildApp(config: ServerConfig, options: {
     if (config.launchId) reply.header('x-mathmeeting-launch-id', config.launchId);
     return { ok: true };
   });
+  const launchId = config.launchId;
+  if (launchId) {
+    app.get('/api/health/socket', {websocket:true}, socket => {
+      socket.send(launchId);
+      socket.close();
+    });
+  }
   if (options.consumeEntry) {
     app.post('/api/launcher/enter', rate(30), async (request, reply) => {
       const ticket = word(object(request.body).ticket, '主持人入口', 43, 43);
@@ -203,6 +214,10 @@ export async function buildApp(config: ServerConfig, options: {
     tick();
     return { app: changed };
   });
+  app.post('/api/admin/apps/:id/test-usage', rate(3), async request =>
+    rtc.testUsageAccess(idFrom(request), account(request, true).username));
+  app.post('/api/admin/apps/:id/repair', rate(6), async request =>
+    admin.repairReservations(account(request, true), idFrom(request), request.body));
   app.get('/api/admin/hosts', async (request) => {
     account(request, true);
     return { hosts: admin.hosts() };
@@ -246,6 +261,7 @@ export async function buildApp(config: ServerConfig, options: {
     const id = idFrom(request);
     const snapshot = meetings.snapshot(id, identity(request.cookies));
     if (snapshot.meeting.state === 'live' && snapshot.self.role === 'host' && snapshot.self.status === 'active') {
+      store.run('DELETE FROM launcher_pending WHERE room_id=?', id);
       options.onHostSession?.(id, request.cookies[GUEST_COOKIE]);
     }
     return { snapshot };

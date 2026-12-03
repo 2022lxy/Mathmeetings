@@ -15,7 +15,7 @@ test('submits the local RTC setup form from a browser', async ({ page }) => {
     await page.getByLabel(/每月批准的安全预算/).fill('8');
     await page.getByRole('checkbox').check();
     const submitted = page.waitForResponse(response => response.url() === url && response.request().method() === 'POST');
-    await page.getByRole('button', { name: '保存设置并开始会议' }).click();
+    await page.getByRole('button', { name: '保存设置并返回启动页' }).click();
     const response = await submitted;
     expect(response.status()).toBe(200);
     await expect(page.getByText('已收到设置。', { exact: false })).toBeVisible();

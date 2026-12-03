@@ -1,5 +1,5 @@
 import { reconcilableUsageWindow, RtcManagementError, VolcRtcManagement, type ManagementCredentials, type ProviderUsageDay } from '../../../packages/rtc-provider/management.ts';
-import type { Store } from './store.ts';
+import { ApiError, type Store } from './store.ts';
 
 type Version = { id: string; provider_app_id: string; management_credentials: string };
 type StopJob = { id: number; version_id: string; room_id: string; member_id: string; attempts: number };
@@ -38,6 +38,7 @@ export class RtcManagement {
         minutes INTEGER NOT NULL,
         PRIMARY KEY (provider_app_id, day_start)
       );
+      CREATE TABLE IF NOT EXISTS rtc_usage_success (provider_app_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS rtc_provider_sync (
         provider_app_id TEXT PRIMARY KEY,
         next_attempt_at INTEGER NOT NULL
@@ -79,6 +80,24 @@ export class RtcManagement {
     if (this.#closing) return Promise.resolve();
     this.#pending ??= this.process().finally(() => { this.#pending = undefined; });
     return this.#pending;
+  }
+
+  async testUsageAccess(appId: string, actor: string) {
+    const version = this.store.get<Version>(`
+      SELECT v.id,v.provider_app_id,v.management_credentials FROM rtc_apps a
+      JOIN rtc_app_versions v ON v.id=a.current_version_id
+      WHERE a.id=? AND a.mode='volcengine' AND v.management_credentials IS NOT NULL
+    `, appId);
+    if (!version) throw new ApiError(409, 'RTC_IAM_MISSING', '未配置此应用的 IAM 用量查询凭证。');
+    this.store.audit(actor, 'rtc.test_usage_access', appId);
+    try {
+      await this.client(version).listUsages({appId:version.provider_app_id, ...reconcilableUsageWindow(this.clock())});
+    } catch (error) {
+      if (error instanceof RtcManagementError && ['access_denied', 'payment_required'].includes(error.kind))
+        throw new ApiError(502, error.kind === 'access_denied' ? 'RTC_IAM_DENIED' : 'RTC_PAYMENT_REQUIRED', error.message);
+      throw new ApiError(502, 'RTC_USAGE_UNVERIFIED', '用量接口未确认请求。请核对 IAM 权限、AppID 和网络。这次检测没有签发媒体 Token。');
+    }
+    return {ok:true};
   }
 
   async close() {
@@ -188,6 +207,7 @@ export class RtcManagement {
           ON CONFLICT(provider_app_id,day_start) DO UPDATE SET minutes=excluded.minutes
         `, version.provider_app_id, row.startsAt, row.totalMinutes);
       }
+      this.store.run('INSERT INTO rtc_usage_success VALUES (?,?) ON CONFLICT(provider_app_id) DO UPDATE SET at=excluded.at', version.provider_app_id, now);
       this.scheduleSync(version.provider_app_id, now + 6 * hour);
     });
   }
