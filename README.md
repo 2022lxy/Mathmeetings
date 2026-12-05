@@ -1,6 +1,6 @@
 # MathMeeting
 
-**Windows 会议入口**。下载最新版并解压，双击 **开始会议.bat**。首次在本机登记火山 RTC 应用、每场人数、时长和费用预算，以后双击打开本机启动页，核对本场预算后点击创建会议。**双击启动会议.bat** 打开手动控制台，**双击停止会议.bat** 停止服务。 [中文操作指南](docs/QUICK_START_ZH.md) · [20 人真实验收清单](docs/LIVE_ACCEPTANCE.md)
+**Windows 会议入口**。下载最新版并解压，双击 **开始会议.bat**。首次在本机登记火山 RTC 应用。以后双击打开启动页，点 **开始并进入会议**。每场默认 12 人（含主持人）、180 分钟，可调小。本地按实际授权记录用量，费用以火山引擎账单为准。**双击启动会议.bat** 打开手动控制台，**双击停止会议.bat** 停止服务。 [中文操作指南](docs/QUICK_START_ZH.md) · [20 人真实验收清单](docs/LIVE_ACCEPTANCE.md)
 
 [**开始 Mock 会议**](https://rawcdn.githack.com/2022lxy/Mathmeetings/c8bfe51dbc6899553605227fd0e65a09ac8421f3/docs/mock/index.html)
 

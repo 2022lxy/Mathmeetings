@@ -23,6 +23,8 @@ const writeMethods = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 const rate = (max: number, timeWindow = '1 minute') => ({ config: { rateLimit: { max, timeWindow } } });
 
 export async function buildApp(config: ServerConfig, options: {
+  instantLauncher?: boolean;
+  onMeetingEnded?: (room: string) => void;
   finishRtcOnClose?: boolean;
   consumeEntry?: (ticket: string) => { guestToken: string; room: string } | undefined;
   onHostSession?: (room: string, guestToken: string | undefined) => void;
@@ -236,6 +238,12 @@ export async function buildApp(config: ServerConfig, options: {
     return { events: admin.audit() };
   });
 
+  if (options.instantLauncher) {
+    app.post('/api/launcher/meetings', rate(15), async (request, reply) => {
+      if (!config.secure) throw new ApiError(503, 'PUBLIC_OFFLINE', '公网线路尚未验证。');
+      return reply.code(201).send({ meeting: await meetings.create(account(request, true), request.body, true) });
+    });
+  }
   app.get('/api/meetings', async (request) => ({ meetings: meetings.list(account(request)) }));
   app.post('/api/meetings', rate(15), async (request, reply) =>
     reply.code(201).send({ meeting: await meetings.create(account(request), request.body) }));
@@ -244,6 +252,7 @@ export async function buildApp(config: ServerConfig, options: {
   app.post('/api/meetings/:id/end', async (request) => {
     const id = idFrom(request);
     const meeting = meetings.end(id, identity(request.cookies));
+    options.onMeetingEnded?.(id);
     publish(id);
     void runVendor();
     return { meeting };
@@ -349,7 +358,10 @@ export async function buildApp(config: ServerConfig, options: {
 
   function tick() {
     try {
-      meetings.sweep(nowMs());
+      const changed = meetings.sweep(nowMs());
+      if (options.onMeetingEnded) {
+        for (const id of changed) if (meetings.row(id).state === 'ended') options.onMeetingEnded(id);
+      }
       for (const id of connections.keys()) publish(id);
     } catch {
       app.log.error('Meeting maintenance pass failed');

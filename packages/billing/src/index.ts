@@ -101,6 +101,9 @@ export class BillingGuard {
         maxParticipants INTEGER NOT NULL,
         closedAt INTEGER
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS billing_instant_meetings (
+        meetingId TEXT PRIMARY KEY REFERENCES billing_reservations(meetingId)
+      ) STRICT;
       CREATE INDEX IF NOT EXISTS billing_reservations_app ON billing_reservations (appId, startsAt, endsAt);
       CREATE TABLE IF NOT EXISTS billing_exposures (
         meetingId TEXT NOT NULL REFERENCES billing_reservations(meetingId),
@@ -114,12 +117,26 @@ export class BillingGuard {
   }
 
   // The caller groups each operation with its meeting mutation in BEGIN IMMEDIATE.
-  reserve(reservation: Reservation, now: number): void {
+  reserve(reservation: Reservation, now: number, instant = false): void {
     const { appId, startsAt, endsAt, meetingId, maxParticipants } = reservation;
     if (!Number.isSafeInteger(startsAt) || !Number.isSafeInteger(endsAt) ||
         !Number.isSafeInteger(maxParticipants) || maxParticipants < 1 || endsAt <= startsAt || endsAt <= now) {
       throw new BillingError('会议预算的时段或人数不有效');
     }
+    if (!instant) this.checkReservationBudget(reservation, now);
+    this.db.prepare(`
+      INSERT INTO billing_reservations (meetingId, appId, startsAt, endsAt, maxParticipants)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(meetingId, appId, startsAt, endsAt, maxParticipants);
+    if (instant) this.db.prepare('INSERT INTO billing_instant_meetings VALUES (?)').run(meetingId);
+  }
+
+  isInstant(meetingId: string) {
+    return Boolean(this.db.prepare('SELECT 1 FROM billing_instant_meetings WHERE meetingId = ?').get(meetingId));
+  }
+
+  private checkReservationBudget(reservation: Reservation, now: number) {
+    const { appId } = reservation;
     const policy = this.getPolicy(appId);
     for (const month of billingMonths(reservation)) {
       const committed = this.totals(appId, month, now).committedMinutes;
@@ -127,10 +144,6 @@ export class BillingGuard {
         throw new BillingError(`${month.label} 本地月度预算不足：本场需预留 ${provisionedMinutes(reservation, month)} 人分钟，剩余 ${Math.max(0, limit(policy) - committed)} 人分钟。请在管理后台核对 SQLite 用量、未到期授权和会议预留。官方剩余额度未核实`);
       }
     }
-    this.db.prepare(`
-      INSERT INTO billing_reservations (meetingId, appId, startsAt, endsAt, maxParticipants)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(meetingId, appId, startsAt, endsAt, maxParticipants);
   }
 
   assertAuthorized(input: { meetingId: string; memberId: string; now: number; expiresAt: number }): void {
@@ -149,6 +162,7 @@ export class BillingGuard {
       throw new BillingError('成员授权名额尚未释放，请在旧 Token 到期后重试');
     }
 
+    if (this.isInstant(meetingId)) return;
     const window = { startsAt: now, endsAt: expiresAt };
     const merged = this.mergeWindow(meetingId, memberId, window);
     const policy = this.getPolicy(reservation.appId);
@@ -207,8 +221,8 @@ export class BillingGuard {
 
   private totals(appId: string, month: Month, now: number, proposed?: Exposure, repairable?: Set<string>) {
     const reservations = this.db.prepare(`
-      SELECT * FROM billing_reservations WHERE appId = ? AND startsAt < ? AND endsAt > ?
-    `).all(appId, month.endsAt, month.startsAt) as unknown as Array<Reservation & { closedAt: number | null }>;
+      SELECT r.*, i.meetingId AS instant FROM billing_reservations r LEFT JOIN billing_instant_meetings i USING (meetingId) WHERE appId = ? AND startsAt < ? AND endsAt > ?
+    `).all(appId, month.endsAt, month.startsAt) as unknown as Array<Reservation & { closedAt: number | null; instant: string | null }>;
     const exposures = this.db.prepare(`
       SELECT e.* FROM billing_exposures e JOIN billing_reservations r ON e.meetingId = r.meetingId
       WHERE r.appId = ? AND e.startsAt < ? AND e.endsAt > ?
@@ -239,7 +253,7 @@ export class BillingGuard {
       const totals = byMeeting.get(reservation.meetingId) ?? { estimated: 0, throughExpiry: 0 };
       estimatedMinutes += totals.estimated;
       outstandingGrantMinutes += totals.throughExpiry - totals.estimated;
-      if (reservation.closedAt === null && reservation.endsAt > now) {
+      if (!reservation.instant && reservation.closedAt === null && reservation.endsAt > now) {
         const remaining = Math.max(0, provisionedMinutes(reservation, month) - totals.throughExpiry);
         reservedMinutes += remaining;
         if (repairable?.has(reservation.meetingId)) repairableMinutes += remaining;

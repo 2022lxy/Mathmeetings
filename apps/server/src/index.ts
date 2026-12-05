@@ -19,6 +19,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const instant = managed && process.env.MATHMEETING_INSTANT === '1';
     const localOrigin = config.origin;
     const app = await buildApp(config, {
+      instantLauncher: instant,
+      onMeetingEnded: instant ? room => {
+        if (entry?.room !== room) return;
+        entry = undefined;
+        ticket = '';
+        if (process.connected) process.send?.({kind:'room-ended', room});
+      } : undefined,
       finishRtcOnClose: managed,
       consumeEntry: instant ? (submitted) => {
         if (!entry || ticket !== submitted) return;

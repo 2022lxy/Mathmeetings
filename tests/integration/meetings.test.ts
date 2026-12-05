@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { buildApp, readConfig } from '../../apps/server/src/index.ts';
 import type { Meeting, RtcGrant, Snapshot } from '../../packages/shared/src/index.ts';
 
@@ -282,4 +282,49 @@ it('recovers an abandoned launcher room after the persisted host-entry deadline'
   app = await buildApp(config);
   expect((await get('/api/meetings/'+id)).json().meeting.state).toBe('ended');
   expect((await get('/api/admin/apps',host)).json().apps[0].billing.reservedMinutes).toBe(0);
+});
+
+it('opens bounded instant meetings with exhausted local budget and keeps enforcing seats and expiry', async () => {
+  const endpoint = '/api/launcher/meetings';
+  const plan = { name: '讨论班', maxParticipants: 12, durationMinutes: 180 };
+  expect((await post(endpoint, plan, host)).statusCode).toBe(404);
+  await app.close();
+  app = await buildApp({ ...config, secure: true }, { instantLauncher: true });
+  const appId = (await get('/api/admin/apps', host)).json().apps[0].id;
+  const policy = await app.inject({ method: 'PATCH', url: '/api/admin/apps/' + appId,
+    headers: {origin, cookie:host}, payload: {warningMinutes: 0, budgetMinutes: 0} });
+  expect(policy.statusCode).toBe(200);
+  expect((await post(endpoint, plan)).statusCode).toBe(401);
+  for (const invalid of [{maxParticipants: 13}, {durationMinutes: 181}]) {
+    expect((await post(endpoint, {...plan, ...invalid}, host)).statusCode).toBe(400);
+  }
+  const response = await post(endpoint, plan, host);
+  expect(response.statusCode, response.body).toBe(201);
+  const meeting = response.json().meeting;
+  expect(meeting.endsAt - meeting.startedAt).toBe(180 * 60_000);
+  const room = '/api/meetings/' + meeting.id;
+  await post(room + '/join', {}, host);
+  await get(room + '/session', host);
+  for (let seat = 1; seat < 12; seat++) {
+    expect((await post(room + '/join', {nickname: '同学' + seat})).statusCode).toBe(200);
+  }
+  expect((await post(room + '/join', {nickname: '候补'})).statusCode).toBe(409);
+  expect((await post(room + '/token', {}, host)).statusCode).toBe(200);
+  await app.close();
+  app = await buildApp({ ...config, secure: true }, { instantLauncher: true });
+  expect((await post(room + '/token', {}, host)).statusCode).toBe(200);
+  const billing = (await get('/api/admin/apps', host)).json().apps[0].billing;
+  expect(billing.reservedMinutes).toBe(0);
+  expect(billing.committedMinutes).toBeGreaterThan(0);
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    clock.mockReturnValue(meeting.endsAt - 30_000);
+    expect((await post(room + '/token', {}, host)).json().grant.expiresAt).toBe(Math.floor(meeting.endsAt / 1000) * 1000);
+    clock.mockReturnValue(meeting.endsAt);
+    expect((await post(room + '/token', {}, host)).json().code).toBe('MEETING_ENDED');
+  } finally {
+    clock.mockRestore();
+  }
+  expect((await post(room + '/end', {}, host)).statusCode).toBe(200);
+  expect((await post(endpoint, plan, host)).statusCode).toBe(201);
 });

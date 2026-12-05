@@ -3,15 +3,14 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 
 const settingsPath = 'data/instant-meeting.json';
-const numberIn = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
 
 export function savedMeeting() {
   if (!existsSync(settingsPath)) return null;
   const value = JSON.parse(readFileSync(settingsPath, 'utf8'));
-  if (!value.appId || !numberIn(value.budget, 1, 8000) || !numberIn(value.minutes, 1, 360) || !numberIn(value.seats, 2, 100)) {
+  if (typeof value.appId !== 'string' || !value.appId) {
     throw new Error('一键会议设置损坏，请保留数据库并重新设置。');
   }
-  return value;
+  return { appId: value.appId };
 }
 
 export async function firstSetup(open, signal) {
@@ -41,13 +40,12 @@ export async function firstSetup(open, signal) {
     const form = new URLSearchParams(body);
     const providerAppId = form.get('appId')?.trim();
     const appKey = form.get('key')?.trim();
-    const seats = Number(form.get('seats')), minutes = Number(form.get('minutes')), budget = Number(form.get('budget'));
     if (!/^[a-z0-9]{24}$/i.test(providerAppId ?? '') || !appKey || appKey.length < 8 || appKey.length > 256 ||
-        !numberIn(seats, 2, 100) || !numberIn(minutes, 1, 360) || !numberIn(budget, seats * (minutes + 1), 8000) || form.get('approved') !== 'on') {
-      return res.writeHead(400).end('请点浏览器的返回按钮，检查应用信息和额度。预算至少应覆盖人数乘以（时长加一分钟），最高 8000 人分钟。');
+        form.get('approved') !== 'on') {
+      return res.writeHead(400).end('请点浏览器的返回按钮，检查应用信息并确认使用授权。');
     }
-    res.end('已收到设置。请保留启动窗口，请回到本机启动页，核对预算后点击创建会议。');
-    complete.resolve({ providerAppId, appKey, seats, minutes, budget });
+    res.end('已收到设置。请保留启动窗口，请回到本机启动页，点击开始会议。');
+    complete.resolve({ providerAppId, appKey });
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   origin = 'http://127.0.0.1:' + server.address().port;
@@ -99,36 +97,23 @@ export function launcherApi(local, origin, config) {
   };
 }
 
-export async function startInstant(local, origin, config, profile, setup, inspect = false) {
+export async function registerInstant(local, origin, config, setup) {
   const api = launcherApi(local, origin, config);
-  if (setup) {
-    const { apps } = await api('admin/apps');
-    const existing = apps.find(a => a.providerAppId === setup.providerAppId);
-    if (existing && (!existing.enabled || existing.allowOverage || existing.billing.budgetMinutes > setup.budget)) {
-      throw new Error('现有 RTC 应用的授权或预算与本次确认不符。请在管理后台启用应用、关闭超额并核对安全预算。');
-    }
-    const app = existing ?? (await api('admin/apps', { name: '科研讨论班', owner: config.ADMIN_USERNAME,
-      providerAppId: setup.providerAppId, appKey: setup.appKey, freeMinutes: setup.budget,
-      budgetMinutes: setup.budget, warningMinutes: Math.floor(setup.budget * 0.8), allowOverage: false })).app;
-    profile = { appId: app.id, seats: setup.seats, minutes: setup.minutes, budget: setup.budget };
-    mkdirSync('data', { recursive: true });
-    writeFileSync(settingsPath, JSON.stringify(profile), { mode: 0o600, flag: 'wx' });
-  }
   const { apps } = await api('admin/apps');
-  const app = apps.find(a => a.id === profile.appId);
-  if (inspect) {
-    if (!app) throw new Error('当前启动设置对应的应用不存在。');
-    const b = app.billing;
-    return { profile, budget: [app.name, 'AppID ' + app.providerAppId, '真实 RTC', b.month + '（北京时间）',
-      '配置免费额度 ' + b.freeMinutes, '月度安全预算 ' + b.budgetMinutes, '本地估计 ' + b.estimatedMinutes,
-      '未到期授权 ' + b.outstandingGrantMinutes, '会议预留 ' + b.reservedMinutes,
-      '本地可用 ' + b.availableMinutes + ' 人分钟', '计划 ' + profile.seats + ' 人 × ' + profile.minutes + ' 分钟'].join(' · ') };
-  }
-  if (!app?.enabled || app.providerAppId === 'mock' || app.allowOverage) {
-    throw new Error('RTC 应用或安全预算已变更，请在管理后台核对。');
-  }
-  const { meeting } = await api('meetings', { name: '科研讨论班', appId: app.id,
-    maxParticipants: profile.seats, durationMinutes: profile.minutes, waitingRoom: true, startImmediately: true, waitForHost: true });
+  const existing = apps.find(a => a.providerAppId === setup.providerAppId);
+  if (existing && !existing.enabled) throw new Error('RTC 应用已停用，请在管理后台核对。');
+  const app = existing ?? (await api('admin/apps', { name: '科研讨论班', owner: config.ADMIN_USERNAME,
+    providerAppId: setup.providerAppId, appKey: setup.appKey })).app;
+  const profile = { appId: app.id };
+  mkdirSync('data', { recursive: true });
+  writeFileSync(settingsPath, JSON.stringify(profile), { mode: 0o600, flag: 'wx' });
+  return profile;
+}
+
+export async function startInstant(local, origin, config, profile, seats, minutes) {
+  const api = launcherApi(local, origin, config);
+  const { meeting } = await api('launcher/meetings', { name: '科研讨论班', appId: profile.appId,
+    maxParticipants: seats, durationMinutes: minutes, waitingRoom: true });
   const path = 'meetings/' + meeting.id;
   try {
     const guest = await api(path + '/join', { nickname: '主持人' }, '');

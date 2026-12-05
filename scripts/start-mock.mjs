@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { httpsOrigin, temporaryTunnel } from './public-tunnel.mjs';
 import { openHostStartPage } from './host-start-page.mjs';
-import { enableRtc, firstSetup, launcherApi, savedMeeting, startInstant } from './instant-meeting.mjs';
+import { enableRtc, firstSetup, launcherApi, registerInstant, savedMeeting, startInstant } from './instant-meeting.mjs';
 import { cloudflareTunnel } from './cloudflare-tunnel.mjs';
 import { openLauncherControl, requestLauncherAction } from './launcher-control.mjs';
 
@@ -314,21 +314,19 @@ async function runLauncher(signal, page) {
         server.child.on('message', ack);
         server.child.send({kind:'route', origin:address}, err => { if (err) finish(err); });
       });
-      async function inspect() {
-        const result = await startInstant(url, origin, config, profile, setup, true);
-        profile = result.profile;
-        setup = undefined;
-        state.budget = result.budget;
-        state.plan = profile;
-      }
       async function cancelWaiting() {
         if (!entry || joined) return;
         const room = entry.room;
         await launcherApi(url, origin, config)('meetings/' + room + '/end', {});
         server.child.send({kind:'forget-entry',room});
+        clearRoom(room);
+      }
+      function clearRoom(room) {
+        if (entry?.room !== room) return;
         entry = ticket = undefined;
+        joined = state.pendingEntry = false;
         page.ready(undefined);
-        state.status = '本次会议已结束，请重新双击开始会议。';
+        state.status = '本次会议已结束，可以开始下一场。';
         console.log(state.status);
       }
       async function connect() {
@@ -351,7 +349,7 @@ async function runLauncher(signal, page) {
             catch (error) { await setRoute(url); throw error; }
             origin = state.public = address;
             state.admin = address + '/?page=admin';
-            state.status = label + ' 已验证。请核对预算后创建会议。';
+            state.status = label + ' 已验证。可以开始会议。';
             state.error = '';
             if (entry && ticket) page.ready(origin + '/#host-entry=' + ticket);
             console.log(state.status + ' 系统公网入口：' + address);
@@ -377,6 +375,7 @@ async function runLauncher(signal, page) {
         state.settled = true;
       }
       server.child.on('message', message => {
+        if (message?.kind === 'room-ended') clearRoom(message.room);
         if (message?.kind === 'host-ticket') {
           state.pendingEntry = false;
           ticket = message.ticket;
@@ -397,23 +396,13 @@ async function runLauncher(signal, page) {
           connecting = true;
           try { await connect(); } finally { connecting = false; }
         }
-        await inspect();
+
         if (action === '/create' && state.public && !entry) {
-          const seats = Number(form.get('seats') ?? profile.seats);
-          const minutes = Number(form.get('minutes') ?? profile.minutes);
-          if (!Number.isInteger(seats) || seats < 2 || seats > 100 || !Number.isInteger(minutes) || minutes < 1 || minutes > 360)
+          const seats = Number(form.get('seats') ?? 12);
+          const minutes = Number(form.get('minutes') ?? 180);
+          if (!Number.isInteger(seats) || seats < 2 || seats > 12 || !Number.isInteger(minutes) || minutes < 1 || minutes > 180)
             throw new Error('请核对人数和时长。');
-          if (!await healthy(origin, 6000, running, launchId)) {
-            relay?.stop();
-            if (!relay) {
-              state.public = '';
-              state.admin = url + '/?page=admin';
-              await setRoute(url);
-              origin = url;
-            }
-            throw new Error('公网复查失败。请重新连接后再创建会议。');
-          }
-          entry = await startInstant(url, origin, config, {...profile, seats, minutes});
+          entry = await startInstant(url, origin, config, profile, seats, minutes);
           state.pendingEntry = true;
           state.status = '会议已创建，等待主持人进入。';
           console.log(state.status);
@@ -421,7 +410,7 @@ async function runLauncher(signal, page) {
         }
       };
       origin = url;
-      try { await inspect(); } catch (error) { state.budget = error.message; }
+      if (setup) profile = await registerInstant(url, origin, config, setup);
       try { await connect(); } finally { connecting = false; }
       await server.completion;
       return;

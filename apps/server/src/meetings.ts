@@ -43,14 +43,14 @@ export class MeetingService {
     account.role, account.id, account.id).map(meetingDTO);
   }
 
-  async create(account: Account, body: unknown) {
+  async create(account: Account, body: unknown, instant = false) {
     const input = object(body);
     const name = word(input.name, '会议名称', 1, 120);
     const now = nowMs();
     const startsAt = integer(input.startsAt ?? now, '会议开始时间', now - 60000, now + 365 * 86400000);
-    const maxDuration = this.admin.settings().maxDurationMinutes;
+    const maxDuration = instant ? 180 : this.admin.settings().maxDurationMinutes;
     const duration = integer(input.durationMinutes ?? Math.min(150, maxDuration), '会议时长', 1, maxDuration);
-    const capacity = integer(input.maxParticipants ?? 15, '人数上限', 2, 100);
+    const capacity = integer(input.maxParticipants ?? (instant ? 12 : 15), '人数上限', 2, instant ? 12 : 100);
     const waiting = checkbox(input.waitingRoom ?? false, '等候室');
     const share = checkbox(input.allowShareRequests ?? true, '允许申请共享');
     const password = input.password === undefined || input.password === '' ? null
@@ -66,9 +66,9 @@ export class MeetingService {
         max_participants, pass_hash, waiting_room, allow_share_requests) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       id, name, account.id, app.id, app.current_version_id, startsAt, duration, capacity, password, Number(waiting), Number(share));
       this.store.audit(account.username, 'meeting.create', id);
-      if (input.startImmediately === true) {
-        if (input.waitForHost === true) this.store.run('INSERT INTO launcher_pending VALUES (?,?)', id, now + 120_000);
-        return this.startInTransaction(id, {account});
+      if (instant || input.startImmediately === true) {
+        if (instant || input.waitForHost === true) this.store.run('INSERT INTO launcher_pending VALUES (?,?)', id, now + 120_000);
+        return this.startInTransaction(id, {account}, instant);
       }
       return this.publicMeeting(id);
     });
@@ -123,7 +123,7 @@ export class MeetingService {
     return this.store.transaction(() => this.startInTransaction(id, identity));
   }
 
-  private startInTransaction(id: string, identity: Identity) {
+  private startInTransaction(id: string, identity: Identity, instant = false) {
     const meeting = this.row(id);
     this.requireManage(meeting, identity);
     if (meeting.state === 'live') return meetingDTO(meeting);
@@ -134,11 +134,11 @@ export class MeetingService {
     if (!app?.enabled || app.mode !== this.config.mode) throw new ApiError(409, 'NO_RTC_APP', '会议绑定的 RTC 应用已停用或不匹配当前模式。');
     if (identity.account) this.admin.permittedApp(identity.account, app.id);
     this.authorizeRealMedia();
-    if (meeting.duration_minutes > this.admin.settings().maxDurationMinutes) {
+    if (!instant && meeting.duration_minutes > this.admin.settings().maxDurationMinutes) {
       throw new ApiError(409, 'DURATION_LIMIT', '该预约已超出当前最长会议时长。');
     }
     const endsAt = now + meeting.duration_minutes * 60000;
-    this.billing.reserve({ meetingId: id, appId: app.id, startsAt: now, endsAt, maxParticipants: meeting.max_participants }, now);
+    this.billing.reserve({ meetingId: id, appId: app.id, startsAt: now, endsAt, maxParticipants: meeting.max_participants }, now, instant);
     this.store.run("UPDATE meetings SET state = 'live', started_at = ?, ends_at = ? WHERE id = ?", now, endsAt, id);
     this.store.audit(this.actor(identity), 'meeting.start', id, now);
     return this.publicMeeting(id);
@@ -426,15 +426,17 @@ export class MeetingService {
           this.endRow(meeting, deadline, 'system');
           changed.add(meeting.id);
         } else {
-          if (!reasons.has(meeting.app_id)) {
+          const instant = this.billing.isInstant(meeting.id);
+          const key = meeting.app_id + (instant ? '/instant' : '/standard');
+          if (!reasons.has(key)) {
             const app = this.admin.app(meeting.app_id);
-            const usage = this.billing.summary(meeting.app_id, now);
+            const usage = instant ? null : this.billing.summary(meeting.app_id, now);
             const reason = !app?.enabled || app.mode !== this.config.mode ? 'disabled'
               : app.mode === 'volcengine' && !this.config.allowUnverifiedHardStop ? 'rtc_gate'
-              : usage.committedMinutes > usage.limitMinutes ? 'budget' : undefined;
-            reasons.set(meeting.app_id, reason);
+              : usage && usage.committedMinutes > usage.limitMinutes ? 'budget' : undefined;
+            reasons.set(key, reason);
           }
-          const reason = reasons.get(meeting.app_id);
+          const reason = reasons.get(key);
           if (reason) {
             this.store.audit('system', 'meeting.stop.' + reason, meeting.id, now);
             this.endRow(meeting, now, 'system');
